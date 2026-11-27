@@ -8446,5 +8446,98 @@ def write_snapshot_manifest(asset_dir, user, records):
     return None
 # WTD_CDX_INCREMENTAL_REFRESH_V1 END
 
+
+
+
+# DATEFILTER-PATCH-BEGIN
+# Independent date limits by tweet publication time (UTC, Twitter Snowflake ID).
+def _twdate_parse_options(argv, *, only_fetch_cdx=False):
+    import sys as _sys
+    from datetime import datetime as _dt, timezone as _tz
+    opts = {"--tweet-after": None, "--tweet-before": None}
+    arguments = list(argv)
+    found = []
+    cleaned = [arguments[0]]
+    i = 1
+    while i < len(arguments):
+        token = arguments[i]
+        opt, eq, value = token.partition("=")
+        if opt in opts:
+            if opts[opt] is not None:
+                raise SystemExit("参数重复：" + opt)
+            if not eq:
+                if i + 1 >= len(arguments):
+                    raise SystemExit("缺少日期：" + opt)
+                value = arguments[i + 1]
+                i += 1
+            value = value.strip()
+            try:
+                moment = _dt.strptime(value, "%Y-%m-%d" if "-" in value else "%Y%m%d")
+                if moment.strftime("%Y-%m-%d" if "-" in value else "%Y%m%d") != value:
+                    raise ValueError(value)
+            except ValueError:
+                raise SystemExit("日期格式应为 YYYY-MM-DD 或 YYYYMMDD：" + value)
+            opts[opt] = moment.replace(tzinfo=_tz.utc)
+            found.append(opt)
+        else:
+            cleaned.append(token)
+        i += 1
+    after, before = opts["--tweet-after"], opts["--tweet-before"]
+    if after is not None and before is not None and after >= before:
+        raise SystemExit("时间范围错误：--tweet-after 必须早于 --tweet-before")
+    if only_fetch_cdx and found and (len(cleaned) < 2 or cleaned[1] != "fetch-cdx"):
+        raise SystemExit("IA 的日期过滤参数只用于 fetch-cdx 子命令")
+    if not found:
+        return None, None
+    _sys.argv[:] = cleaned
+    return (after.timestamp() if after is not None else None,
+            before.timestamp() if before is not None else None)
+
+
+def _twdate_from_url(value):
+    import re as _re
+    match = _re.search(r"/(?:status|statuses)/(\d+)(?=$|[/?&#])", str(value), _re.I)
+    if not match:
+        return None
+    try:
+        n = int(match.group(1))
+        if n <= 0:
+            return None
+        return ((n >> 22) + 1288834974657) / 1000.0
+    except ValueError:
+        return None
+
+
+def _twdate_allowed(url, after, before):
+    stamp = _twdate_from_url(url)
+    return stamp is not None and (after is None or stamp >= after) and (before is None or stamp < before)
+# DATEFILTER-PATCH-COMMON-END
+
+
+def _twdate_wtd_entry(main_func):
+    import sys as _sys
+    after, before = _twdate_parse_options(_sys.argv)
+    if after is None and before is None:
+        return main_func()
+    original_fetch = globals()['fetch_snapshots']
+    original_resolve = globals()['resolve_snapshot_records']
+
+    def filtered_fetch(*args, **kwargs):
+        snapshots = original_fetch(*args, **kwargs)
+        kept = [(ts, url) for ts, url in snapshots if _twdate_allowed(url, after, before)]
+        print(f'[tweet-date] CDX 快照 {len(snapshots)} 条，范围内 {len(kept)} 条。')
+        return kept
+
+    def filtered_resolve(*args, **kwargs):
+        records, origin = original_resolve(*args, **kwargs)
+        kept = [record for record in records if _twdate_allowed(record.original_url, after, before)]
+        print(f'[tweet-date] 本次待处理记录 {len(records)} 条，范围内 {len(kept)} 条。')
+        return kept, origin
+
+    globals()['fetch_snapshots'] = filtered_fetch
+    globals()['resolve_snapshot_records'] = filtered_resolve
+    return main_func()
+# DATEFILTER-PATCH-END-WTD
+
 if __name__ == "__main__":
-    main()
+    _twdate_wtd_entry(main)
