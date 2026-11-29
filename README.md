@@ -23,6 +23,9 @@ python "browser_response_import.py" scan username "response.txt"（或--scan）
 --exclude-ids tweetid  
 排除指定id推文不导入独立json
 
+--restore-historical-profile  
+开启时优先向前寻找本地最接近的历史推文恢复用户信息
+
 --no-auto-repair-existing  
 不根据导入的上级推文自动修复已存在的下级回复的上级回复链（默认修复）
 
