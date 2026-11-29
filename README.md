@@ -12,7 +12,8 @@ HTML生成已适配下级回复独立归档
 ————————————————————————————————————————————————————
 
 browser_response_import  
-用于将从浏览器response获取的TweetDetailGraphQL数据导入webarchived_tweet_downloader归档
+用于将从浏览器response获取的TweetDetailGraphQL数据导入webarchived_tweet_downloader归档  
+已适配新版x-web提供的GraphQL数据
 
 python "browser_response_import.py" username "response.txt"  
 支持txt/json/多个文件/文件夹
