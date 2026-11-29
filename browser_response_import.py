@@ -9,6 +9,7 @@ No X Developer API requests are made. Media and HTML generation delegate to WTD'
     python "browser_response_import.py" USER responses/
     python "browser_response_import.py" scan USER response.txt
     python "browser_response_import.py" USER a.txt b.json --json-only
+    python "browser_response_import.py" USER response.txt --restore-historical-profile
     python "browser_response_import.py" USER response.json --exclude-ids 1234567890123456789 2345678901234567890
 
 Default is FULL IMPORT: write missing snapshots, fetch original media URLs,
@@ -26,6 +27,10 @@ already present in this target's local WTD archive. No other archive is read.
 Unrelated conversations and embedded quote cards are never bulk-imported.
 This script cannot discover replies absent from the supplied network Responses.
 Original response files are neither changed nor removed.
+Response profile data is preserved by default. --restore-historical-profile
+explicitly enables historical target-account profile restoration using
+existing local WTD JSON, regardless of whether each valid snapshot came
+from Wayback or browser Response import. Identity checks use numeric IDs.
 Console diagnostics are concise Chinese summaries grouped by missing ancestor
 or unverifiable root. Missing ancestors are checked against real, valid local
 WTD primary JSON before any warning is issued. Only affected source response FILENAMES are displayed,
@@ -42,6 +47,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict, deque
+from bisect import bisect_right
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -141,7 +147,9 @@ def tweet_signature(tweet: dict) -> tuple:
     legacy = obj(tweet.get('legacy'))
     media = sequence(obj(legacy.get('extended_entities')).get('media')) or sequence(obj(legacy.get('entities')).get('media'))
     note = obj(obj(obj(tweet.get('note_tweet')).get('note_tweet_results')).get('result'))
-    return (user_id(tweet), user_name(tweet).lower(),
+    # A screen name/profile can change between captures of the SAME tweet.
+    # The numeric author ID and reply graph, not the screen name, define identity.
+    return (user_id(tweet),
             string(legacy.get('created_at')), string(legacy.get('full_text')),
             string(note.get('text')),
             string(legacy.get('conversation_id_str')),
@@ -255,8 +263,7 @@ def choose_conversation_posts(
     """
     seeds = {
         tid for tid, tweet in mains.items()
-        if user_name(tweet).casefold() == target.casefold()
-        and user_id(tweet) == confirmed_user_id
+        if user_id(tweet) == confirmed_user_id
     }
     roots = {
         tid for tid in seeds
@@ -1213,6 +1220,176 @@ def collect_existing(core, asset_dir: Path, json_dir: Path, target: str):
 
 
 
+
+# The source of historical names and profile data is the user's own local WTD
+# primary snapshots.  Browser Responses may describe an old tweet with today's
+# screen name, avatar and profile; those values must not silently overwrite history.
+HISTORICAL_PROFILE_FIELDS = (
+    'username', 'name', 'profile_image_url', 'description', 'location', 'url',
+    'created_at', 'protected', 'verified', 'entities', 'public_metrics',
+)
+
+
+def _local_primary_author(core, payload: dict, tweet_node: dict) -> tuple[str, dict]:
+    """Identify the *primary* author's profile by numeric ID; ignore mentions."""
+    legacy = obj(tweet_node.get('legacy'))
+    user_result_node = obj(obj(obj(tweet_node.get('core')).get('user_results')).get('result'))
+    uid = valid_id(tweet_node.get('author_id') or tweet_node.get('user_id_str')
+                   or legacy.get('user_id_str') or user_result_node.get('rest_id')
+                   or obj(tweet_node.get('user')).get('id_str'))
+    if not uid:
+        return '', {}
+    for candidate in sequence(obj(payload.get('includes')).get('users')):
+        candidate = obj(candidate)
+        if valid_id(candidate.get('id') or candidate.get('id_str')) == uid:
+            name = string(candidate.get('username') or candidate.get('screen_name')).strip()
+            if name:
+                p = deepcopy(candidate)
+                p['id'] = uid
+                p['username'] = name
+                return uid, p
+    old = obj(user_result_node.get('legacy')) or obj(tweet_node.get('user'))
+    core_user = obj(user_result_node.get('core'))
+    name = string(core_user.get('screen_name') or old.get('screen_name')
+                  or tweet_node.get('screen_name') or legacy.get('screen_name')).strip()
+    if not name:
+        return uid, {}
+    p = {'id': uid, 'username': name}
+    if core_user.get('name') or old.get('name'):
+        p['name'] = string(core_user.get('name') or old.get('name'))
+    for field, dest in (
+        ('description', 'description'), ('location', 'location'),
+        ('url', 'url'), ('profile_image_url_https', 'profile_image_url'),
+        ('profile_image_url', 'profile_image_url'), ('created_at', 'created_at'),
+        ('protected', 'protected'), ('verified', 'verified'),
+        ('entities', 'entities'),
+    ):
+        if field in old:
+            p[dest] = deepcopy(old[field])
+    if any(k in old for k in ('followers_count', 'friends_count', 'statuses_count')):
+        p['public_metrics'] = {
+            'followers_count': old.get('followers_count', 0),
+            'following_count': old.get('friends_count', 0),
+            'tweet_count': old.get('statuses_count', 0),
+            'listed_count': old.get('listed_count', 0),
+        }
+    return uid, p
+
+
+class LocalHistoricalProfiles:
+    """Historical target-account profiles only; never changes existing JSON."""
+    def __init__(self, core, json_dir: Path, archive_username: str):
+        self.by_id: dict[str, list[tuple[datetime, dict]]] = defaultdict(list)
+        anchored_ids: set[str] = set()
+        for path in sorted(json_dir.glob('*.json')):
+            parsed = core.parse_snapshot_filename(path.name)
+            if not parsed:
+                continue
+            _timestamp, tid = parsed
+            payload = core.load_snapshot_json(path)
+            if not isinstance(payload, dict):
+                continue
+            node = core.find_primary_tweet_node(payload, core.reconstruct_original_url('i', tid))
+            if not isinstance(node, dict):
+                continue
+            # The local file must actually represent this tweet as its primary.
+            if valid_id(core._extract_metadata_from_node(node).get('tweet_id')) != tid:
+                continue
+            uid, profile = _local_primary_author(core, payload, node)
+            if not uid or not profile.get('username'):
+                continue
+            if profile['username'].casefold() == archive_username.casefold():
+                anchored_ids.add(uid)
+            # Any valid local primary JSON may serve as a historical profile
+            # sample, including browser Response imports and manually edited
+            # files. No source allowlist, exclusion or verification marker.
+            created = core._parse_tweet_created_at(core._tweet_node_created_at(node))
+            if created is None:
+                continue
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            self.by_id[uid].append((created.astimezone(timezone.utc), profile))
+        if len(anchored_ids) > 1:
+            raise ImportErrorSafe('本地历史 JSON 中归档用户名对应多个不同的作者 ID，拒绝猜测账号身份。')
+        self.target_id = next(iter(anchored_ids), '')
+        for entries in self.by_id.values():
+            entries.sort(key=lambda item: item[0])
+
+    def historical(self, author_id: str, created: datetime) -> dict | None:
+        entries = self.by_id.get(author_id, [])
+        if not entries:
+            return None
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        created = created.astimezone(timezone.utc)
+        # One nearest historical snapshot: prefer the latest not after the
+        # tweet; otherwise use the earliest later snapshot.  All local JSON
+        # sources follow the same rule, with no per-field verification filter.
+        dates = [date for date, _ in entries]
+        index = bisect_right(dates, created)
+        return deepcopy(entries[index - 1 if index else 0][1])
+
+
+def restore_target_profiles(payload: dict, target_id: str,
+                            history: LocalHistoricalProfiles) -> tuple[dict, int]:
+    """Restore only matching target ID profiles, including reply-chain payloads.
+
+    Each nested payload's own primary publish time is used when available.
+    Keeps other authors and all tweet IDs, text, edges and media unchanged.
+    """
+    if not target_id or not history.by_id.get(target_id):
+        return payload, 0
+    changed = 0
+    visited: set[int] = set()
+    def visit(node, fallback_time: datetime | None = None):
+        nonlocal changed
+        if isinstance(node, list):
+            for child in node:
+                visit(child, fallback_time)
+            return
+        if not isinstance(node, dict) or id(node) in visited:
+            return
+        visited.add(id(node))
+        main = obj(node.get('data'))
+        published = fallback_time
+        if main.get('created_at'):
+            try:
+                dt = datetime.fromisoformat(string(main['created_at']).replace('Z', '+00:00'))
+                published = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+            except ValueError:
+                pass
+        inc = obj(node.get('includes'))
+        if published:
+            old = history.historical(target_id, published)
+            if old:
+                for user in sequence(inc.get('users')):
+                    if not isinstance(user, dict) or valid_id(user.get('id')) != target_id:
+                        continue
+                    for field in HISTORICAL_PROFILE_FIELDS:
+                        if field in old and old[field] is not None:
+                            # Preserve values from the selected local profile, including blanks.
+                            if user.get(field) != old[field]:
+                                user[field] = deepcopy(old[field])
+                                changed += 1
+                    user['id'] = target_id
+        for child in node.values():
+            if isinstance(child, (dict, list)):
+                visit(child, published)
+    visit(payload)
+    return payload, changed
+
+
+def payload_primary_username(snapshot: dict, fallback: str) -> str:
+    primary = obj(snapshot.get('data'))
+    author_id = valid_id(primary.get('author_id'))
+    for u in sequence(obj(snapshot.get('includes')).get('users')):
+        if valid_id(obj(u).get('id')) == author_id:
+            name = string(obj(u).get('username')).strip()
+            if name:
+                return name
+    return fallback or 'i'
+
+
 def _local_root_author(core, path: Path, root_id: str) -> tuple[str, str, str]:
     """Independently verify a local WTD root snapshot's ID and author identity.
 
@@ -1274,13 +1451,13 @@ def _local_root_author(core, path: Path, root_id: str) -> tuple[str, str, str]:
     direct_name = string(node.get('screen_name') or legacy.get('screen_name')).strip()
     if direct_name:
         usernames.add(direct_name.casefold())
-    if len(usernames) != 1:
-        return '', '', 'root author username missing or contradictory'
-    return next(iter(usernames)), primary_id, ''
+    # A historical tweet may carry an old or changed screen name; only the
+    # validated numeric author ID is authoritative for archive ownership.
+    return (sorted(usernames)[0] if usernames else ''), primary_id, ''
 
 
 def verify_local_roots(core, mains: dict[str, dict], existing: dict[str, Path],
-                       target: str) -> tuple[dict[str, str], dict[str, str]]:
+                       target: str, target_author_id: str) -> tuple[dict[str, str], dict[str, str]]:
     """Verify on-disk local root content; return verified roots and failures.
 
     Failure messages are joined to EVERY captured reply in the caller so an
@@ -1304,12 +1481,12 @@ def verify_local_roots(core, mains: dict[str, dict], existing: dict[str, Path],
         if issue:
             failed[root_id] = f'local root not usable ({issue})'
             continue
-        if author != target.casefold():
-            failed[root_id] = f'local root author @{author} differs from target @{target}'
+        if author_id != target_author_id:
+            failed[root_id] = 'local root author ID differs from verified target author ID'
             continue
         captured = mains.get(root_id)
-        if captured and (user_id(captured) != author_id or user_name(captured).casefold() != author):
-            failed[root_id] = 'local and captured root authors disagree'
+        if captured and user_id(captured) != author_id:
+            failed[root_id] = 'local and captured root author IDs disagree'
             continue
         verified[root_id] = author_id
     if len(set(verified.values())) > 1:
@@ -1600,6 +1777,8 @@ def main(argv=None) -> int:
     parser.add_argument('responses', nargs='+', metavar='RESPONSE', help='Response JSON/TXT file(s), or folders')
     parser.add_argument('--scan', action='store_true', help='Read-only preview; write/download/render nothing (alias: scan USER RESPONSE)')
     parser.add_argument('--json-only', action='store_true', help='Only import JSON; intentionally skip all media and HTML steps')
+    parser.add_argument('--restore-historical-profile', action='store_true',
+                        help='Opt in to replacing ONLY the target account profile with local historical JSON data; default preserves Response profiles')
     parser.add_argument('--repair-existing-context', action='store_true',
                         help='Additionally repair missing parent context in Response-matched browser-imported JSON')
     parser.add_argument('--no-auto-repair-existing', action='store_true',
@@ -1640,34 +1819,42 @@ def main(argv=None) -> int:
         existing_context_repairs: list[tuple[str, Path, dict, dict]] = []
         repaired_new_context = 0
         unresolved_context = 0
-        target_posts = {tid: tweet for tid, tweet in mains.items()
-                        if user_name(tweet).casefold() == target.casefold()}
+        history = LocalHistoricalProfiles(core, json_dir, target)
         verified_local_roots: dict[str, str] = {}
         failed_local_roots: dict[str, str] = {}
         blocked_replies = 0
+        # Prefer a numeric author ID proven by this archive's historical
+        # primary JSON.  A currently renamed Response may have no @target at all.
+        confirmed_author_id = history.target_id
+        if not confirmed_author_id:
+            # Bootstrap for a new/empty archive: exact username is usable only
+            # to obtain an initial account ID, never to override an existing ID.
+            matching = {user_id(t) for t in mains.values()
+                        if user_name(t).casefold() == target.casefold()}
+            if len(matching) > 1:
+                raise ImportErrorSafe('响应中的归档用户名对应多个作者 ID，拒绝猜测身份。')
+            confirmed_author_id = next(iter(matching), '')
+        if not confirmed_author_id:
+            raise ImportErrorSafe('无法从本地历史 JSON 或响应确定目标账号的作者 ID；未导入。')
+        # A user can rename the account; name differences are never identity
+        # mismatches once its author ID has been verified.
+        target_posts = {tid: tweet for tid, tweet in mains.items()
+                        if user_id(tweet) == confirmed_author_id}
         if target_posts:
-            target_ids = {user_id(tweet) for tweet in target_posts.values()}
-            if len(target_ids) != 1:
-                raise ImportErrorSafe(
-                    'The target username maps to multiple author IDs in the inputs: '
-                    + ', '.join(sorted(target_ids)) + '; refusing import.')
-            confirmed_author_id = next(iter(target_ids))
-            print(f'已验证目标账号：@{target}')
+            print(f'已验证目标账号作者 ID：{confirmed_author_id}')
         else:
             # Deleted/unavailable roots do not appear in TweetDetail responses.
-            # Verify an on-disk root instead of accepting mere @mentions.
+            # Verify an on-disk root against the same numeric account ID.
             verified_local_roots, failed_local_roots = verify_local_roots(
-                core, mains, existing, target)
+                core, mains, existing, target, confirmed_author_id)
             failed_errors, blocked_replies = unverified_reply_errors(
                 mains, failed_local_roots, sources)
             errors.extend(failed_errors)
             if not verified_local_roots:
                 show_diagnostics(info, warnings, errors)
                 raise ImportErrorSafe(
-                    f'响应中没有 @{target} 本人推文，也没有可验证的本地根推文；'
-                    f'{blocked_replies} 条回复无法导入。')
-            confirmed_author_id = next(iter(verified_local_roots.values()))
-            # One summary later; do not print every verified root ID here.
+                    f'响应中没有目标账号（作者 ID {confirmed_author_id}）的推文，'
+                    f'也没有可验证的本地根推文；{blocked_replies} 条回复无法导入。')
         selected, roles, scope_stats = choose_conversation_posts(
             mains, target, confirmed_author_id, verified_local_roots)
         stats.update(scope_stats)
@@ -1776,9 +1963,17 @@ def main(argv=None) -> int:
                                for w in warnings):
                         warnings.append(missing_ancestor_warning(
                             tid, tweet, unresolved, sources))
-                # WTD has its own timestamp and filename construction.
+                # Historical profile restoration is explicit opt-in.  Without
+                # the flag, keep the Response's own profile information.
+                # Author verification by numeric ID remains unconditional.
+                if args.restore_historical_profile:
+                    snapshot, _ = restore_target_profiles(snapshot, confirmed_author_id, history)
+                # Manifest URL follows the primary profile used in this
+                # snapshot (Response by default, restored when opted in).
+                # Media URLs and tweet IDs are unchanged.
                 timestamp = core.parse_x_api_created_at_timestamp(snapshot['data']['created_at'])
-                original_url = core.reconstruct_original_url(user_name(tweet), tid)
+                original_url = core.reconstruct_original_url(
+                    payload_primary_username(snapshot, user_name(tweet)), tid)
                 dest = core.build_json_output_path(json_dir, timestamp, original_url, {'tweet_id': tid})
                 if dest.exists():
                     stats['occupied_paths'] += 1
