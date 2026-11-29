@@ -27,6 +27,10 @@ already present in this target's local WTD archive. No other archive is read.
 Unrelated conversations and embedded quote cards are never bulk-imported.
 This script cannot discover replies absent from the supplied network Responses.
 Original response files are neither changed nor removed.
+2026 x-web TweetDetail/Relay fields are normalized on copies before legacy
+integrity checks. A malformed/inconsistent media or reply record is rejected;
+no existing WTD snapshot is overwritten. Historical profile restoration remains
+opt-in and is restricted to the verified numeric target author ID.
 Response profile data is preserved by default. --restore-historical-profile
 explicitly enables historical target-account profile restoration using
 existing local WTD JSON, regardless of whether each valid snapshot came
@@ -121,6 +125,8 @@ def tweet_id(tweet: dict) -> str:
 
 def author_integrity_issue(tweet: dict) -> str:
     """Reject conflicting author and tweet identities instead of trusting one field."""
+    if obj(tweet).get('_xweb_import_errors'):
+        return 'x-web fields conflict: ' + '; '.join(tweet['_xweb_import_errors'])
     legacy = obj(tweet.get('legacy'))
     profile = user_result(tweet)
     legacy_user = valid_id(legacy.get('user_id_str'))
@@ -226,6 +232,240 @@ def available_reply_ancestors(tweet: dict, all_posts: dict[str, dict]) -> tuple[
     return found, ''
 
 
+# >>> XWEB_TWEETDETAIL_COMPAT_V2 >>>
+# Normalize X's 2026 x-web/Relay Tweet objects into the legacy GraphQL field
+# layout expected by the existing, otherwise unchanged WTD Response importer.
+# Source JSON files and original Tweet objects are never mutated.
+import html as _xweb_html
+
+
+def _xweb_valid_offset(raw_text: str, value):
+    """Translate x-web Unicode positions into *decoded* legacy UTF-16 offsets.
+
+    New x-web entity positions in the supplied samples count Python/Unicode
+    code points, while the older GraphQL entities use UTF-16 code units.
+    Decode HTML entities BEFORE computing the resulting offsets: for example
+    '&amp;' becomes '&', and a preceding emoji consumes two UTF-16 units.
+    """
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        return None
+    if value > len(raw_text):
+        return None
+    prefix = _xweb_html.unescape(raw_text[:value])
+    return len(prefix.encode('utf-16-le')) // 2
+
+
+def _xweb_entity_with_legacy_offsets(source, raw_text: str):
+    entry = deepcopy(source)
+    indices = entry.get('indices')
+    if isinstance(indices, list) and len(indices) == 2:
+        begin = _xweb_valid_offset(raw_text, indices[0])
+        end = _xweb_valid_offset(raw_text, indices[1])
+        if begin is None or end is None or end < begin:
+            # Invalid entity offsets cannot be silently 'fixed'. Retain text
+            # but drop only the suspect entity metadata.
+            return None
+        entry['indices'] = [begin, end]
+    return entry
+
+
+def _xweb_id_field(value):
+    return valid_id(value)
+
+
+def normalize_xweb_tweet(tweet: dict, _depth: int = 0) -> dict:
+    """Copy and normalize a new X Relay Tweet; keep old GraphQL Tweet intact.
+
+    Leaves all old import/selection/archiving functions untouched by filling
+    only the missing legacy fields from newer fields. Explicit contradictions
+    are marked for the importer's author/relationship integrity validation.
+    """
+    if not isinstance(tweet, dict):
+        return tweet
+    details = obj(tweet.get('details'))
+    media2 = sequence(tweet.get('media_entities2'))
+    has_new_fields = ('created_at_ms' in details or 'full_text' in details or
+                      bool(media2) or bool(tweet.get('reply_to_results')) or
+                      bool(tweet.get('quoted_tweet_results')))
+    if not has_new_fields:
+        return tweet
+    result = deepcopy(tweet)
+    legacy = obj(result.get('legacy'))
+    if not isinstance(result.get('legacy'), dict):
+        legacy = {}
+        result['legacy'] = legacy
+    errors = []
+    tid = tweet_id(result)
+
+    created_ms = details.get('created_at_ms')
+    if created_ms is not None:
+        try:
+            if isinstance(created_ms, bool) or not isinstance(created_ms, (int, str)):
+                raise ValueError('invalid millisecond timestamp type')
+            stamp = int(created_ms)
+            if stamp < 1_000_000_000_000 or stamp >= 10_000_000_000_000:
+                raise ValueError('timestamp outside expected millisecond range')
+            modern_time = datetime.fromtimestamp(stamp / 1000, timezone.utc)
+            if legacy.get('created_at'):
+                old_time = iso_date(legacy['created_at'])
+                if not old_time or old_time != modern_time.isoformat(timespec='seconds').replace('+00:00', 'Z'):
+                    errors.append('legacy and details created_at disagree')
+            else:
+                legacy['created_at'] = modern_time.isoformat(timespec='seconds')
+        except (ValueError, OverflowError, TypeError, OSError):
+            errors.append('created_at_ms is invalid')
+
+    raw_text = string(details.get('full_text')) if 'full_text' in details else string(legacy.get('full_text'))
+    if 'full_text' in details and not legacy.get('full_text'):
+        legacy['full_text'] = _xweb_html.unescape(raw_text)
+    elif 'full_text' in details and string(legacy.get('full_text')) == raw_text:
+        legacy['full_text'] = _xweb_html.unescape(raw_text)
+    elif 'full_text' in details and _xweb_html.unescape(raw_text) != string(legacy.get('full_text')):
+        errors.append('legacy and details full_text disagree')
+
+    # New Relay profiles expose is_blue_verified rather than verified.
+    # Only fill the legacy boolean when an explicit existing value is absent.
+    profile = user_result(result)
+    verification = obj(profile.get('verification'))
+    if ('verified' not in verification and
+            isinstance(verification.get('is_blue_verified'), bool)):
+        verification['verified'] = verification['is_blue_verified']
+
+    counts = obj(result.get('counts'))
+    for modern, old in (('retweet_count', 'retweet_count'),
+                        ('reply_count', 'reply_count'),
+                        ('favorite_count', 'favorite_count'),
+                        ('quote_count', 'quote_count'),
+                        ('bookmark_count', 'bookmark_count')):
+        if old not in legacy and modern in counts:
+            legacy[old] = counts[modern]
+
+    raw_parent = obj(result.get('reply_to_results')).get('rest_id')
+    parent_id = _xweb_id_field(raw_parent)
+    if raw_parent is not None and not parent_id:
+        errors.append('reply_to_results.rest_id is invalid')
+    old_parent = _xweb_id_field(legacy.get('in_reply_to_status_id_str'))
+    if parent_id:
+        if old_parent and old_parent != parent_id:
+            errors.append('reply parent ID conflict')
+        elif not old_parent:
+            legacy['in_reply_to_status_id_str'] = parent_id
+    raw_parent_author = obj(result.get('reply_to_user_results')).get('rest_id')
+    parent_author = _xweb_id_field(raw_parent_author)
+    if raw_parent_author is not None and not parent_author:
+        errors.append('reply_to_user_results.rest_id is invalid')
+    old_parent_author = _xweb_id_field(legacy.get('in_reply_to_user_id_str'))
+    if parent_author:
+        if old_parent_author and old_parent_author != parent_author:
+            errors.append('reply parent author ID conflict')
+        elif not old_parent_author:
+            legacy['in_reply_to_user_id_str'] = parent_author
+    if not legacy.get('conversation_id_str') and not parent_id and tid:
+        # Only a tweet WITHOUT a known parent can serve as its own root.
+        legacy['conversation_id_str'] = tid
+
+    quote = obj(result.get('quoted_tweet_results'))
+    quote_id = _xweb_id_field(quote.get('rest_id'))
+    if quote.get('rest_id') is not None and not quote_id:
+        errors.append('quoted_tweet_results.rest_id is invalid')
+    quote_obj = obj(quote.get('result'))
+    if quote_obj and _depth < 8:
+        quote_obj = normalize_xweb_tweet(quote_obj, _depth + 1)
+        if tweet_id(quote_obj):
+            if quote_id and quote_id != tweet_id(quote_obj):
+                errors.append('quoted_tweet_results wrapper and result IDs differ')
+            elif quote_obj.get('_xweb_import_errors'):
+                errors.append('quoted tweet metadata invalid')
+            else:
+                result['quoted_status_result'] = {'result': quote_obj}
+                quote_id = quote_id or tweet_id(quote_obj)
+    if not quote_id:
+        permalink = obj(legacy.get('quoted_status_permalink'))
+        match = re.search(r'/status/(\d{5,25})(?:\b|/|$)',
+                          string(permalink.get('expanded')))
+        if match:
+            quote_id = match.group(1)
+    old_quote = _xweb_id_field(legacy.get('quoted_status_id_str'))
+    if quote_id:
+        if old_quote and old_quote != quote_id:
+            errors.append('quoted ID conflict')
+        elif not old_quote:
+            legacy['quoted_status_id_str'] = quote_id
+
+    legacy_entities = obj(legacy.get('entities'))
+    if not legacy_entities:
+        legacy_entities = {}
+        legacy['entities'] = legacy_entities
+    if 'full_text' in details:
+        # New indices are Unicode code-point offsets; the legacy importer
+        # converts UTF-16 offsets back to Unicode positions later.
+        sources = (
+            ('urls', sequence(result.get('url_entities'))),
+            ('user_mentions', sequence(result.get('mention_entities'))),
+            ('hashtags', sequence(details.get('hashtag_entities'))),
+            ('symbols', sequence(details.get('cashtag_entities'))),
+        )
+        for field, items in sources:
+            if items and not sequence(legacy_entities.get(field)):
+                mapped = []
+                for e in items:
+                    if isinstance(e, dict):
+                        converted = _xweb_entity_with_legacy_offsets(e, raw_text)
+                        if converted is not None:
+                            mapped.append(converted)
+                if mapped:
+                    legacy_entities[field] = mapped
+
+    if media2:
+        converted_media = []
+        kinds = {'photo': '3', 'video': '7', 'animated_gif': '13'}
+        for m in media2:
+            if not isinstance(m, dict) or m.get('type') not in kinds:
+                errors.append('x-web media has unsupported type')
+                continue
+            kind = m['type']
+            mid = _xweb_id_field(m.get('id_str'))
+            key = string(m.get('media_key')).strip()
+            if not key and mid:
+                key = kinds[kind] + '_' + mid
+            if not key:
+                errors.append('media lacks a stable media key/id')
+                continue
+            if key.split('_', 1)[0] not in (('3',) if kind == 'photo' else ('7', '13', '16')):
+                errors.append('media key has unknown type prefix')
+                continue
+            media = deepcopy(m)
+            media['media_key'] = key
+            if not string(media.get('media_url_https') or media.get('media_url')):
+                errors.append('x-web media has no image/thumbnail URL')
+            if kind in ('video', 'animated_gif'):
+                variants = sequence(obj(media.get('video_info')).get('variants'))
+                if not any(obj(v).get('content_type') == 'video/mp4' and obj(v).get('url') for v in variants):
+                    errors.append('x-web video/GIF has no downloadable MP4 variant')
+            if isinstance(media.get('indices'), list):
+                off = _xweb_entity_with_legacy_offsets(media, raw_text)
+                if off is not None:
+                    media = off
+            converted_media.append(media)
+        if converted_media:
+            old_media = sequence(obj(legacy.get('extended_entities')).get('media'))
+            if old_media and all(obj(m).get('media_key') for m in old_media):
+                if {string(obj(m).get('media_key')) for m in old_media} != {m['media_key'] for m in converted_media}:
+                    errors.append('legacy and media_entities2 media keys disagree')
+            else:
+                legacy['extended_entities'] = {'media': converted_media}
+            # Modern legacy.entities.media contains only expanded_url, not
+            # the full media record. Extended entities remain authoritative.
+            if not sequence(legacy_entities.get('media')):
+                legacy_entities['media'] = deepcopy(converted_media)
+        elif any(obj(m).get('type') in kinds for m in media2):
+            errors.append('unusable x-web media_entities2')
+
+    if errors:
+        result['_xweb_import_errors'] = errors
+    return result
+# <<< XWEB_TWEETDETAIL_COMPAT_V2 <<<
+
 def iter_timeline_results(node: Any):
     """Traverse TimelineTimelineItem and TimelineTimelineModule items, not quoted objects."""
     if isinstance(node, list):
@@ -235,8 +475,8 @@ def iter_timeline_results(node: Any):
         tweet_results = obj(node.get('tweet_results'))
         if tweet_results:
             candidate = obj(tweet_results.get('result'))
-            if tweet_id(candidate) and obj(candidate.get('legacy')):
-                yield candidate
+            if tweet_id(candidate) and (obj(candidate.get('legacy')) or obj(candidate.get('details'))):
+                yield normalize_xweb_tweet(candidate)
             # Tweet wrapper is a leaf: quoted_status_result is context only.
             return
         for value in node.values():
@@ -595,7 +835,9 @@ def build_payload(main: dict, all_posts: dict[str, dict], core=None, archive_use
             if tid == main_id:
                 raise
             continue
-        users_by_id[user_id(t)] = convert_user(t)
+        # Main tweet is inserted first; embedded quote/ancestor users may be
+        # sparse, so never overwrite a more complete main-author profile.
+        users_by_id.setdefault(user_id(t), convert_user(t))
         for m in media:
             media_by_key.setdefault(m['media_key'], m)
     # Also preserve profiles for mentioned users when supplied in the response.
