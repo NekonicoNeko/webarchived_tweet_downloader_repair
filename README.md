@@ -8,12 +8,13 @@ HTML生成已适配下级回复独立归档
 修复HTML将所有带评论树的根推文也显示在“回复”栏中的问题  
 --refresh-snapshots改为增量合并机制  
 增加了指定时间范围参数--tweet-after 2020-01-01 --tweet-before 2024-01-01，UTC时间，支持 YYYY-MM-DD 或 YYYYMMDD
+增加了修复引用推文参数--repair-quote-depth --quote-repair-scan
 
 ————————————————————————————————————————————————————
 
 browser_response_import  
-用于将从浏览器response获取的TweetDetailGraphQL数据导入webarchived_tweet_downloader归档  
-已适配新版x-web提供的GraphQL数据
+用于将从浏览器response获取的TweetDetailGraphQL数据导入webarchived_tweet_downloader归档（已适配新版x-web提供的GraphQL JSON、WaybackTweetHTMLCapture JSON）  
+导入后会自动根据新导入的上级推文修复已存在的下级回复的上级回复链，并执行WTD的修复失效引用推文、修复缺失上级回复链、媒体下载、重新生成 HTML 和索引流程
 
 python "browser_response_import.py" username "response.txt"  
 支持txt/json/多个文件/文件夹
@@ -28,7 +29,16 @@ python "browser_response_import.py" scan username "response.txt"（或--scan）
 开启时优先向前寻找本地最接近的历史推文恢复用户信息
 
 --no-auto-repair-existing  
-不根据导入的上级推文自动修复已存在的下级回复的上级回复链（默认修复）
+跳过修复已存在的下级回复的上级回复链  
+--post-repair-all  
+引用推文和上级回复链的修复流程扫描整个归档，而不只是本次新增或更新的 JSON  
+--no-post-repair  
+跳过对引用推文和上级回复链的修复  
+--post-quote-depth 8  
+--post-reply-depth 8  
+自定义修复深度  
+--post-repair-use-x-api  
+允许修复时使用已配置的 X Developer API
 
 --repair-existing-context  
 修复导入器已导入的推文上级回复链未嵌入本地上级回复的问题（de旧版本的bug用，只有用旧版本导入过的才需要跑，现在已经没这个bug了）
