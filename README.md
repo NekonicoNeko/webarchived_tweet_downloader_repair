@@ -41,3 +41,14 @@ wtd_archive_diagnose
 扫描归档文件缺失推文，生成诊断报告  
 
 python wtd_archive_diagnose.py username
+
+————————————————————————————————————————————————————
+
+wtd_profile_editor  
+用于修正json中的用户资料,兼容Twitter API v1 JSON、Twitter API v2 JSON、Wayback页面提取JSON
+
+python wtd_profile_editor.py target "author_id" from ".json"  
+从单个 JSON 提取指定用户资料到 CMD（输出可直接复制为 TXT）
+
+python wtd_profile_editor.py target "author_id" depend "profile.txt" edit ".json/G:\归档\某账号\json"  
+从 TXT 提取用户资料修改指定 JSON,支持一次修改整个文件夹
