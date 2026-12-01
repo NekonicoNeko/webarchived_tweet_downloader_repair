@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""WTD / Wayback HTML Capture 历史用户资料 TXT 编辑器（独立脚本，不依赖 WTD 内部模块）。
+"""WTD / IA / TweetDetail / Wayback 用户资料 TXT 编辑器（独立脚本）。
 
 从单个 JSON 提取指定用户资料到 CMD（输出可直接复制为 TXT）：
   python wtd_profile_editor.py target 123456789 from "20240319191256_123.json"
@@ -15,11 +15,13 @@ TXT 示例（只写要修改的字段，未列出的字段保持不变）：
   profile_image_url = "https://example.com/avatar.jpg"
   description = "第一行\\n第二行"
   protected = false
+  is_blue_verified = false
   public_metrics = {"followers_count": 123}
 
 TXT 使用 UTF-8，支持 # 注释、JSON 字符串及简单不带引号的文字值。
-支持 WTD includes.users / 旧版 legacy / X GraphQL 及 Wayback HTML Capture 用户资料。
-Wayback / GraphQL 的头像、简介、位置等字段按实际嵌套结构读写；
+支持 WTD includes.users / IA 旧版 API v1 / X GraphQL 及 Wayback HTML Capture 用户资料。
+新版 X GraphQL 的头像、简介、位置、简介实体和蓝标认证按实际嵌套结构读写；
+verified 和 is_blue_verified 是不同字段，不能互相代替。
 未在网页出现的资料不自动推断，修改只对明确写入 TXT 的字段生效。
 编辑操作只对匹配的数字用户 ID 生效；不更改作者 ID、推文 ID、回复关系。
 写入前集中确认（--yes 可跳过），不生成 .bak 等备份文件。
@@ -37,7 +39,7 @@ import tempfile
 
 FIELDS = (
     'username', 'name', 'profile_image_url', 'description', 'location', 'url',
-    'created_at', 'protected', 'verified', 'entities', 'public_metrics',
+    'created_at', 'protected', 'verified', 'is_blue_verified', 'entities', 'public_metrics',
 )
 FIELD_SET = set(FIELDS)
 LEGACY_KEYS = {
@@ -59,6 +61,15 @@ METRICS_TO_LEGACY = {
     'listed_count': 'listed_count',
 }
 LEGACY_METRICS = {v: k for k, v in METRICS_TO_LEGACY.items()}
+
+# Recent X responses may have legacy={"notifications": false} rather than a
+# historical user profile. Do not write unsupported profile fields into that
+# unrelated legacy placeholder: the importer will not read them.
+LEGACY_PROFILE_KEYS = set().union(*LEGACY_KEYS.values(), METRICS_TO_LEGACY.values())
+
+
+def has_legacy_profile(user: object) -> bool:
+    return isinstance(user, dict) and bool(LEGACY_PROFILE_KEYS.intersection(user))
 
 
 class ProfileEditError(Exception):
@@ -159,7 +170,7 @@ def to_fields(kind: str, profile: dict) -> dict:
         return {key: deepcopy(profile[key]) for key in FIELDS if key in profile}
     if kind == 'legacy':
         return legacy_to_fields(profile)
-    legacy = profile.get('legacy') if isinstance(profile.get('legacy'), dict) else {}
+    legacy = profile.get('legacy') if has_legacy_profile(profile.get('legacy')) else {}
     result = legacy_to_fields(legacy)
     core = profile.get('core') if isinstance(profile.get('core'), dict) else {}
     for field, key in (('username', 'screen_name'), ('name', 'name')):
@@ -173,11 +184,16 @@ def to_fields(kind: str, profile: dict) -> dict:
         ('location', 'location', 'location'),
         ('protected', 'privacy', 'protected'),
         ('verified', 'verification', 'verified'),
+        ('is_blue_verified', 'verification', 'is_blue_verified'),
     )
     for field, section, key in nested:
         container = profile.get(section)
         if isinstance(container, dict) and key in container:
             result[field] = deepcopy(container[key])
+    bio = profile.get('profile_bio')
+    if ('entities' not in result and isinstance(bio, dict)
+            and 'entities' in bio):
+        result['entities'] = deepcopy(bio['entities'])
     counts = profile.get('relationship_counts')
     tweets = profile.get('tweet_counts')
     modern_metrics = {}
@@ -223,7 +239,7 @@ def print_profile(path: Path, author_id: str):
     if missing:
         print('# 尚无值的字段（需要填写时取消前面的 #）：')
         for field in missing:
-            default = '{}' if field in ('entities', 'public_metrics') else ('false' if field in ('protected', 'verified') else '""')
+            default = '{}' if field in ('entities', 'public_metrics') else ('false' if field in ('protected', 'verified', 'is_blue_verified') else '""')
             print(f'# {field} = {default}')
 
 
@@ -238,7 +254,7 @@ def parse_txt_value(field: str, raw: str, line: int):
         if not isinstance(value, dict):
             raise ProfileEditError(f'TXT 第 {line} 行：{field} 必须是 JSON 对象')
         return value
-    if field in ('protected', 'verified'):
+    if field in ('protected', 'verified', 'is_blue_verified'):
         low = raw.lower()
         if low in ('true', 'yes', '1'):
             return True
@@ -284,6 +300,8 @@ def read_fields(txt_path: Path) -> dict:
 
 
 def edit_legacy(user: dict, fields: dict) -> int:
+    if 'is_blue_verified' in fields:
+        raise ProfileEditError('旧版 API v1 用户资料没有 is_blue_verified 字段，不能将蓝标认证等同于 verified')
     changes = 0
     for key, value in fields.items():
         if key == 'public_metrics':
@@ -330,10 +348,21 @@ def set_graphql_field(user: dict, section: str, key: str, value) -> int:
 def edit_graphql(user: dict, fields: dict) -> int:
     changes = 0
     legacy = user.get('legacy')
-    if isinstance(legacy, dict):
+    genuine_legacy = has_legacy_profile(legacy)
+    if not genuine_legacy:
+        unsupported = sorted(set(fields) & {'url', 'created_at'})
+        if unsupported:
+            raise ProfileEditError(
+                '当前新版 GraphQL / Wayback 用户对象没有可写的旧版用户资料，不能可靠写入：'
+                + ', '.join(unsupported))
+
+    if genuine_legacy:
         # Retain previous legacy compatibility; when a modern nested field also
         # exists, update it too, to prevent diverging user data in one payload.
-        changes += edit_legacy(legacy, fields)
+        # Blue verification is a separate modern field, never legacy. Leave
+        # the actual legacy verified value unchanged unless explicitly edited.
+        changes += edit_legacy(legacy, {k: v for k, v in fields.items()
+                                        if k != 'is_blue_verified'})
 
     for field, key in (('username', 'screen_name'), ('name', 'name')):
         if field in fields:
@@ -345,10 +374,17 @@ def edit_graphql(user: dict, fields: dict) -> int:
         ('location', 'location', 'location'),
         ('protected', 'privacy', 'protected'),
         ('verified', 'verification', 'verified'),
+        ('is_blue_verified', 'verification', 'is_blue_verified'),
     )
     for field, section, key in nested:
         if field in fields:
             changes += set_graphql_field(user, section, key, fields[field])
+
+    # Recent X GraphQL keeps bio entities under profile_bio, whereas older
+    # GraphQL user results also carry legacy.entities. When both are present,
+    # update each representation without modifying unrelated fields.
+    if 'entities' in fields:
+        changes += set_graphql_field(user, 'profile_bio', 'entities', fields['entities'])
 
     metrics = fields.get('public_metrics')
     if isinstance(metrics, dict):
@@ -360,16 +396,6 @@ def edit_graphql(user: dict, fields: dict) -> int:
         if 'tweet_count' in metrics:
             changes += set_graphql_field(user, 'tweet_counts', 'tweets', metrics['tweet_count'])
 
-    # Other legacy-only fields (url, created_at, entities) can be edited in
-    # traditional GraphQL objects when legacy exists. A newly created legacy
-    # object would not be consumed by browser_response_import.convert_user(),
-    # so don't silently claim those fields were updated in a Wayback result.
-    if not isinstance(legacy, dict):
-        unsupported = sorted(set(fields) & {'url', 'created_at', 'entities'})
-        if unsupported:
-            raise ProfileEditError(
-                '当前 Wayback/新版 GraphQL 用户对象缺少 legacy，不能可靠写入字段：'
-                + ', '.join(unsupported) + '；其他支持的字段可单独编辑')
     return changes
 
 
