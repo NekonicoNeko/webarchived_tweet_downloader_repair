@@ -45,7 +45,7 @@ python wtd_archive_diagnose.py username
 ————————————————————————————————————————————————————
 
 wtd_profile_editor  
-用于修正json中的用户资料,兼容Twitter API v1 JSON、Twitter API v2 JSON、TweetDetail GraphQL Response JSON、WaybackHTML提取JSON
+用于修正json中的用户资料,兼容Twitter API v1 JSON、Twitter API v2 JSON、新旧版TweetDetail GraphQL Response JSON、WaybackHTML提取JSON
 
 python wtd_profile_editor.py target "author_id" from ".json"  
 从单个 JSON 提取指定用户资料到 CMD（输出可直接复制为 TXT）
