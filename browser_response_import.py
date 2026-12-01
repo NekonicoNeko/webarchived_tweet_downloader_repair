@@ -3,19 +3,24 @@
 """Import already-captured X GraphQL Response JSON into a WTD archive.
 
 Placed next to the *repaired* download_archive.py; run from its directory.
-No X Developer API requests are made. Media and HTML generation delegate to WTD's existing implementation.
+No X Developer API requests are made by default. Opt in with
+--post-repair-use-x-api to allow configured paid X API lookups during reply repair.
+Quote repair uses local JSON/Wayback.
+Media and HTML generation delegate to WTD's existing implementation.
 
     python "browser_response_import.py" USER response.txt
     python "browser_response_import.py" USER responses/
     python "browser_response_import.py" scan USER response.txt
     python "browser_response_import.py" USER a.txt b.json --json-only
     python "browser_response_import.py" USER response.txt --restore-historical-profile
+    python "browser_response_import.py" USER responses/ --post-repair-all
     python "browser_response_import.py" USER response.json --exclude-ids 1234567890123456789 2345678901234567890
 
 Default is FULL IMPORT: write missing snapshots, fetch original media URLs,
-then rebuild the complete WTD HTML bundle (five archive views + index).
+automatically repair quote/reply JSON context, then download media and rebuild
+the WTD HTML bundle (five archive views + index).
 Explicit `scan` or `--scan` is read-only. `--json-only` intentionally skips
-media download and HTML generation.
+media download and HTML generation, and skip the new online quote/reply repair.
 
 Save the target account's captured timeline posts AND all captured descendants
 of its posts as individual WTD snapshots, even when other
@@ -46,6 +51,10 @@ are repaired automatically (local-only).
 --exclude-ids suppresses only independent snapshot output for selected tweet IDs.
 Those tweets may still be present as parent/quote context inside other JSON files;
 pre-existing WTD snapshots are never deleted or altered by this option.
+Full import auto-runs WTD quote + reply-chain JSON repairs on the newly added or
+context-updated snapshots before media and HTML. --post-repair-all widens the
+scope. --no-post-repair disables this; scan/--json-only never trigger it.
+Requires the integrated quote-repair patch inside download_archive.py; no extra module.
 """
 from __future__ import annotations
 
@@ -675,6 +684,41 @@ def entity_list(legacy: dict) -> dict:
     return result
 
 
+def xweb_user_verified(user: dict) -> bool:
+    """Map old and x-web badge fields to WTD's single `verified` boolean.
+
+    New X can return verification.verified=False for an account with a visible
+    blue/gold/gray check. A positive blue flag or a recognized verified_type
+    therefore wins over an explicit negative legacy boolean. Do not treat
+    non-empty unknown strings (or string "false") as verified.
+
+    This only affects freshly converted Response users: historical profile
+    restoration still has the final say when explicitly requested.
+    """
+    verification = obj(user.get('verification'))
+    legacy = obj(user.get('legacy'))
+    for flag in (
+        verification.get('verified'),
+        verification.get('is_blue_verified'),
+        user.get('is_blue_verified'),
+        user.get('verified'),
+        legacy.get('verified'),
+        legacy.get('is_blue_verified'),
+    ):
+        if flag is True:
+            return True
+    # Values observed in X's verified_type fields across old/new responses.
+    verified_types = {'blue', 'premium', 'business', 'government', 'legacy'}
+    for field in (
+        verification.get('verified_type'),
+        user.get('verified_type'),
+        legacy.get('verified_type'),
+    ):
+        if isinstance(field, str) and field.strip().casefold() in verified_types:
+            return True
+    return False
+
+
 def convert_user(t: dict) -> dict:
     u = user_result(t)
     core = obj(u.get('core'))
@@ -688,7 +732,7 @@ def convert_user(t: dict) -> dict:
         'description': string(bio.get('description')),
         'profile_image_url': string(obj(u.get('avatar')).get('image_url')),
         'protected': bool(obj(u.get('privacy')).get('protected', False)),
-        'verified': bool(obj(u.get('verification')).get('verified', False)),
+        'verified': xweb_user_verified(u),
         'public_metrics': {
             'followers_count': counts.get('followers', 0),
             'following_count': counts.get('following', 0),
@@ -1406,6 +1450,8 @@ def auto_repair_existing_descendants(core, json_dir: Path, existing: dict[str, P
                 raise ImportErrorSafe(f'推文 {tid} 文件在修复时发生变化，已跳过')
             _write_enriched_existing_json(core, path, original, enriched, tid)
             repaired += 1
+            if touched_paths is not None:
+                touched_paths.add(path)
         except Exception as exc:
             failures += 1
             print(f'警告：自动修复已有下级回复 {tid} 失败：{type(exc).__name__}: {exc}')
@@ -2005,6 +2051,171 @@ def update_manifest(core, manifest: dict, asset_dir: Path, json_dir: Path, targe
     return len(saved['snapshots'])
 
 
+
+# --- v23: run quote + reply-chain JSON recovery between import and media/HTML ---
+
+def check_post_repair_support(core) -> None:
+    """Reject an incomplete installation before changing any archive JSON."""
+    required_quote = ('repair_quotes_from_snapshot_records', 'quote_repair_atomic_save')
+    missing_quote = [name for name in required_quote if not callable(getattr(core, name, None))]
+    if missing_quote:
+        raise ImportErrorSafe(
+            '当前 download_archive.py 尚未安装内置引用修复补丁：' + ', '.join(missing_quote)
+            + '。请先运行 apply_quote_repair_patch.py，或用 --no-post-repair 跳过自动修复。')
+    required = ('repair_reply_chain_for_snapshot_record', 'find_primary_tweet_node',
+                'find_tweet_node_by_id', '_find_referenced_tweet_nodes',
+                '_get_referenced_tweet_ids', '_extract_metadata_from_node',
+                'parse_snapshot_filename', 'load_snapshot_records',
+                'build_local_tweet_snapshot_index', 'iter_local_snapshot_payloads_for_tweet',
+                'fetch_wayback_tweet_payload')
+    absent = [name for name in required if not callable(getattr(core, name, None))]
+    if absent:
+        raise ImportErrorSafe('WTD 版本缺少自动补全所需函数：' + ', '.join(absent))
+
+
+def _safe_reply_repair_one(core, record, auths, access_index, depth: int, json_dir: Path) -> tuple[bool, bool]:
+    """Run WTD's actual reply repair on a staging copy; commit context only.
+
+    Staging prevents the upstream WTD helper from modifying a live JSON directly.
+    The original file is atomically replaced only after identity/content checks,
+    unchanged-file verification and an exact-byte backup.
+    """
+    path = Path(record.json_path)
+    if path.is_symlink() or path.resolve().parent != json_dir.resolve():
+        raise ImportErrorSafe('待修复 JSON 不在本归档目录内，或是符号链接')
+    before = path.read_bytes()
+    original = json.loads(before.decode('utf-8-sig'))
+    if not isinstance(original, dict):
+        raise ImportErrorSafe('现有 JSON 不是对象')
+    nameinfo = core.parse_snapshot_filename(path.name)
+    expected = valid_id(nameinfo[1]) if nameinfo else ''
+    primary = core.find_primary_tweet_node(original, record.original_url)
+    if not (expected and isinstance(primary, dict) and
+            valid_id(core._extract_metadata_from_node(primary).get('tweet_id')) == expected):
+        raise ImportErrorSafe('JSON 主推文 ID 无法验证')
+    staging = None
+    try:
+        with tempfile.NamedTemporaryFile('wb', dir=path.parent,
+                                         prefix='.import-reply-stage-', suffix='.tmp',
+                                         delete=False) as handle:
+            staging = Path(handle.name)
+            handle.write(before)
+            handle.flush()
+            os.fsync(handle.fileno())
+        test_record = replace(record, json_path=staging)
+        candidate, changed = core.repair_reply_chain_for_snapshot_record(
+            test_record, auths, depth, resume=False,
+            reply_chain_use_wayback=True, x_api_access_index=access_index)
+        after = json.loads(staging.read_text(encoding='utf-8'))
+        if not isinstance(after, dict):
+            raise ImportErrorSafe('回复修复结果不是 JSON 对象')
+        if original.get('data') != after.get('data'):
+            raise ImportErrorSafe('修复意外修改了原推文主体，已拒绝写回')
+        # WTD's repair may add reference context/caches, never change original
+        # settings, source metadata, or unrelated top-level fields.
+        for key in set(original) | set(after):
+            if key not in ('_pale_fire', 'includes') and original.get(key) != after.get(key):
+                raise ImportErrorSafe('回复修复意外修改了其他字段：' + key)
+        if original == after:
+            return bool(candidate), False
+        test_primary = core.find_primary_tweet_node(after, record.original_url)
+        if not (isinstance(test_primary, dict) and
+                valid_id(core._extract_metadata_from_node(test_primary).get('tweet_id')) == expected):
+            raise ImportErrorSafe('修复后主推文 ID 校验失败')
+        # No removal or replacement of already stored author/media records.
+        old_inc, new_inc = obj(original.get('includes')), obj(after.get('includes'))
+        for field in ('users', 'media', 'tweets'):
+            before_items = sequence(old_inc.get(field))
+            after_items = sequence(new_inc.get(field))
+            if after_items[:len(before_items)] != before_items:
+                raise ImportErrorSafe('修复意外修改了已有 includes.' + field)
+        core.quote_repair_atomic_save(path, before, after, json_dir / '_import_reply_repair_backups')
+        return bool(candidate), True
+    finally:
+        if staging is not None:
+            staging.unlink(missing_ok=True)
+            staging.with_name(staging.name + '.tmp').unlink(missing_ok=True)
+
+
+def run_post_import_repairs(core, target: str, asset_dir: Path, json_dir: Path,
+                            imported_records: list, additional_paths: set[Path],
+                            *, all_archive: bool, quote_depth: int,
+                            reply_depth: int, use_x_api: bool = False) -> tuple[int, int]:
+    """Repair quoted tweets first, then reply ancestry; do not touch media/HTML."""
+    all_records = [r for r in core.load_snapshot_records(asset_dir, json_dir, target)
+                   if Path(r.json_path).is_file()]
+    if all_archive:
+        chosen = all_records
+    else:
+        selected = {Path(r.json_path).resolve() for r in imported_records}
+        selected.update(Path(p).resolve() for p in additional_paths)
+        chosen = [r for r in all_records if Path(r.json_path).resolve() in selected]
+    # Disallow duplicate paths (e.g. duplicated manifest entries).
+    chosen = list({Path(r.json_path).resolve(): r for r in chosen}.values())
+    if not chosen:
+        print('自动引用/回复修复：本次没有新增或更新的 JSON，跳过。')
+        return 0, 0
+    print(f'自动补全：检查 {len(chosen)} 条 JSON（'
+          f'{"整个归档" if all_archive else "本次新增/更新"}）；'
+          f'引用深度 {quote_depth}，上级回复深度 {reply_depth}。', flush=True)
+    # A previous import or WTD context lookup may have cached the local index
+    # before these new JSON files were written. Refresh it before the repairs.
+    for name in ('LOCAL_TWEET_INDEX_CACHE', 'LOCAL_CONVERSATION_INDEX_CACHE',
+                 '_WTD_EMBEDDED_REPLY_FALLBACK_V3_INDEX'):
+        cache = getattr(core, name, None)
+        if isinstance(cache, dict):
+            cache.pop(str(json_dir.resolve()), None)
+    # WTD's built-in quote repair uses read-verify/backup/atomic context-only write.
+    quote = core.repair_quotes_from_snapshot_records(core, chosen, json_dir=json_dir,
+                          depth=quote_depth, scan=False, local_only=False)
+    print(f'引用补全：本地恢复 {quote["recovered_local"]} 条，'
+          f'Wayback 恢复 {quote["recovered_wayback"]} 条，'
+          f'仍缺 {quote["missing"]} 条，'
+          f'更新 JSON {quote["updated"]} 份，'
+          f'跳过/错误 {quote["errors"] + quote["incomplete_existing"]} 项。', flush=True)
+    # Same function used by WTD's --repair-reply-chain-depth, but run on a
+    # staging file per record to protect originals and other historical fields.
+    # Preserve the importer's historical no-paid-X-API guarantee by default.
+    # WTD still uses local JSON + Wayback without a token. Paid X API access
+    # is opt-in only; never silently load credentials from an existing .env.
+    auths = ''
+    if use_x_api:
+        env_file = Path(__file__).resolve().parent / '.env'
+        if callable(getattr(core, 'get_x_api_auths_from_env_files', None)):
+            auths = core.get_x_api_auths_from_env_files([str(env_file)])
+        if not auths and callable(getattr(core, 'get_x_api_auth', None)):
+            auths = core.get_x_api_auth()
+        if callable(getattr(core, 'parse_float_env', None)) and callable(getattr(core, 'set_x_api_min_interval', None)):
+            core.set_x_api_min_interval(core.parse_float_env(
+                'X_API_MIN_INTERVAL_SECONDS',
+                getattr(core, 'DEFAULT_X_API_MIN_INTERVAL_SECONDS', 1.2)))
+    print('上级回复补全来源：本地 JSON + Wayback' +
+          (' + 已配置 X API' if use_x_api and auths else '（不调用付费 X API）'), flush=True)
+    access = core.load_x_api_access_index(asset_dir) if callable(getattr(core, 'load_x_api_access_index', None)) else None
+    previous_access = deepcopy(access)
+    checked = candidates = updated = failed = 0
+    for record in chosen:
+        checked += 1
+        try:
+            candidate, wrote = _safe_reply_repair_one(
+                core, record, auths, access, reply_depth, json_dir)
+            candidates += bool(candidate)
+            updated += bool(wrote)
+        except Exception as exc:
+            failed += 1
+            print(f'警告：{Path(record.json_path).name} 上级回复修复跳过：'
+                  f'{type(exc).__name__}: {exc}', flush=True)
+        if checked % 25 == 0:
+            print(f'上级回复修复：已检查 {checked}/{len(chosen)}，'
+                  f'更新 {updated}，失败 {failed}。', flush=True)
+    if (access is not None and access != previous_access and
+            callable(getattr(core, 'write_x_api_access_index', None))):
+        core.write_x_api_access_index(asset_dir, access)
+    print(f'上级回复补全：检查 {checked} 份，候选 {candidates} 份，'
+          f'更新 JSON {updated} 份，失败 {failed} 份。', flush=True)
+    return quote['errors'], failed
+
+
 def main(argv=None) -> int:
     raw_args = list(argv) if argv is not None else sys.argv[1:]
     # `scan USER response.txt` is a readable command; `--scan` is an alias.
@@ -2025,6 +2236,16 @@ def main(argv=None) -> int:
                         help='Additionally repair missing parent context in Response-matched browser-imported JSON')
     parser.add_argument('--no-auto-repair-existing', action='store_true',
                         help='Disable automatic local-only repair of existing descendant replies after importing new parents')
+    parser.add_argument('--no-post-repair', action='store_true',
+                        help='Skip automatic quote/reply repairs before media/HTML rendering')
+    parser.add_argument('--post-repair-all', action='store_true',
+                        help='Repair all archived JSON, not only tweets newly imported or context-updated')
+    parser.add_argument('--post-quote-depth', type=int, default=8, metavar='N',
+                        help='Quote repair recursion depth (1..16, default: 8)')
+    parser.add_argument('--post-reply-depth', type=int, default=8, metavar='N',
+                        help='Reply-chain repair depth (1..32, default: 8)')
+    parser.add_argument('--post-repair-use-x-api', action='store_true',
+                        help='Opt in to configured X Developer API credentials for reply-chain recovery')
     parser.add_argument('--workers', type=int, default=8, metavar='N', help='WTD media/render workers (default: 8)')
     parser.add_argument('--exclude-ids', nargs='+', action='append', metavar='TWEET_ID',
                         help='Exclude listed tweet IDs from NEW independent snapshots; '
@@ -2034,6 +2255,10 @@ def main(argv=None) -> int:
     args.scan = args.scan or scan_command
     if not 1 <= args.workers <= 64:
         parser.error('--workers must be between 1 and 64')
+    if not 1 <= args.post_quote_depth <= 16:
+        parser.error('--post-quote-depth must be between 1 and 16')
+    if not 1 <= args.post_reply_depth <= 32:
+        parser.error('--post-reply-depth must be between 1 and 32')
     target = args.twitter_username.strip().lstrip('@')
     if not USER_RE.fullmatch(target):
         parser.error('Invalid X username')
@@ -2054,6 +2279,10 @@ def main(argv=None) -> int:
             import download_archive as core
         except ImportError as exc:
             raise ImportErrorSafe('Put this script next to the patched download_archive.py; import failed: ' + str(exc)) from exc
+        # The normal full-import path promises automatic recovery; verify that
+        # the separate WTD quote repair module is installed *before* writing.
+        if not args.scan and not args.json_only and not args.no_post_repair:
+            check_post_repair_support(core)
         output_path, asset_dir, media_dir, json_dir, asset_name = core.build_output_paths(target)
         manifest, existing, occupied = collect_existing(core, asset_dir, json_dir, target)
         all_posts = {**quoted, **mains}
@@ -2316,6 +2545,7 @@ def main(argv=None) -> int:
             written.append(core.SnapshotRecord(timestamp=ts, original_url=original_url, json_path=dest))
 
         repaired_count = 0
+        repaired_context_paths: set[Path] = set()
         for tid, path, original, enriched in existing_context_repairs:
             # Strict no-overwrite safety if another program has changed the file
             # since this process inspected it.
@@ -2327,6 +2557,7 @@ def main(argv=None) -> int:
             try:
                 _write_enriched_existing_json(core, path, original, enriched, tid)
                 repaired_count += 1
+                repaired_context_paths.add(path)
             except (OSError, ImportErrorSafe) as exc:
                 errors.append({'kind': 'write', 'sources': sorted(sources.get(tid, [])),
                                'reason': '推文 ' + tid + ' 上级引用修复失败：' + str(exc)})
@@ -2335,10 +2566,12 @@ def main(argv=None) -> int:
                   f'旧 JSON 修复 {repaired_count} 条；'
                   f'仍缺上级 {unresolved_context} 条（保留原引用 ID）。')
         total = update_manifest(core, manifest, asset_dir, json_dir, target, written)
+        post_repair_touched_paths = set(repaired_context_paths)
         if not args.no_auto_repair_existing and written:
             print('自动检查本次新增推文所影响的已有下级回复（仅本地 JSON）……', flush=True)
             affected_count, auto_repaired, auto_failed = auto_repair_existing_descendants(
-                core, json_dir, existing, written, all_posts)
+                core, json_dir, existing, written, all_posts,
+                touched_paths=post_repair_touched_paths)
             print(f'下级回复自动补链：关联 {affected_count} 条；'
                   f'实际修复 {auto_repaired} 条；失败 {auto_failed} 条。')
             if auto_failed:
@@ -2352,6 +2585,22 @@ def main(argv=None) -> int:
                 print(f'部分成功：新增 {len(written)} 条；待检查问题 {len(errors)} 项；'
                       f'根推文验证失败跳过 {blocked_replies} 条。')
             return 3 if errors else 0
+
+        # Stage 1.5: Optional automatic JSON quote/reply restoration BEFORE media.
+        # scan and --json-only have already returned, preserving their behavior.
+        if not args.no_post_repair:
+            context_paths = post_repair_touched_paths
+            quote_failures, reply_failures = run_post_import_repairs(
+                core, target, asset_dir, json_dir, written, context_paths,
+                all_archive=args.post_repair_all,
+                quote_depth=args.post_quote_depth,
+                reply_depth=args.post_reply_depth,
+                use_x_api=args.post_repair_use_x_api)
+            if quote_failures or reply_failures:
+                errors.append({'kind': 'post_repair', 'sources': [],
+                               'reason': f'自动引用/回复修复有 {quote_failures + reply_failures} 项失败，请查看日志'})
+        else:
+            print('自动引用/回复修复：已按 --no-post-repair 跳过。')
 
         # Stage 2: WTD's native HTML pipeline consumes ALL existing + newly
         # imported records, not merely written records. This updates old roots'

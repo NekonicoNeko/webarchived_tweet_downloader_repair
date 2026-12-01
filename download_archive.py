@@ -7760,6 +7760,359 @@ def should_load_x_api_auths(args: argparse.Namespace) -> bool:
     )
 
 
+# WTD_QUOTE_REPAIR_INLINE_V2_BEGIN
+# Integrated quote recovery engine; no external module required.
+from collections import deque
+from copy import deepcopy
+from typing import Any
+import tempfile
+
+_WTDQ_ID_RE = re.compile(r"^[0-9]{5,25}$")
+
+
+def _wtdq_obj(v: Any) -> dict:
+    return v if isinstance(v, dict) else {}
+
+
+def _wtdq_arr(v: Any) -> list:
+    return v if isinstance(v, list) else []
+
+
+def _wtdq_id(v: Any) -> str:
+    value = str(v).strip() if v is not None else ''
+    return value if _WTDQ_ID_RE.fullmatch(value) else ''
+
+
+def _wtdq_quote_ids(core, node: dict) -> list[str]:
+    result = []
+    seen = set()
+    def add(value):
+        tid = _wtdq_id(value)
+        if tid and tid not in seen:
+            seen.add(tid)
+            result.append(tid)
+    for tid in core._get_referenced_tweet_ids(node, 'quoted'):
+        add(tid)
+    # Newer GraphQL responses can carry a quote edge in quoted_tweet_results.
+    for key in ('quoted_tweet_results', 'quoted_status_result'):
+        wrapper = _wtdq_obj(node.get(key))
+        add(wrapper.get('rest_id'))
+        add(_wtdq_obj(wrapper.get('result')).get('rest_id'))
+    for value in (_wtdq_obj(node.get('legacy')).get('quoted_status_permalink'), node.get('quoted_status_permalink')):
+        raw = str(value.get('expanded') or value.get('expanded_url') or '') if isinstance(value, dict) else ''
+        match = re.search(r'/status/(\d{5,25})(?:\b|/|$)', raw)
+        if match:
+            add(match.group(1))
+    return result
+
+
+def _wtdq_author_id(node: dict) -> str:
+    legacy = _wtdq_obj(node.get('legacy'))
+    profile = _wtdq_obj(_wtdq_obj(_wtdq_obj(node.get('core')).get('user_results')).get('result'))
+    user = _wtdq_obj(node.get('user'))
+    return _wtdq_id(node.get('author_id') or legacy.get('user_id_str') or
+               profile.get('rest_id') or user.get('id_str') or user.get('id'))
+
+
+def _wtdq_source_components(core, payload: dict, tid: str) -> tuple[dict, list[dict], list[dict]] | None:
+    """Return an exact-ID meaningful quote node and its own user/media context."""
+    if not isinstance(payload, dict):
+        return None
+    node = core.find_tweet_node_by_id(payload, tid)
+    if not isinstance(node, dict) or _wtdq_id(core._extract_metadata_from_node(node).get('tweet_id')) != tid:
+        return None
+    text = core._extract_tweet_text_from_node(node)
+    attachments = _wtdq_obj(node.get('attachments'))
+    keys = {str(k) for k in _wtdq_arr(attachments.get('media_keys')) if isinstance(k, str)}
+    source_inc = _wtdq_obj(payload.get('includes'))
+    all_media = {str(m.get('media_key')): m for m in _wtdq_arr(source_inc.get('media'))
+                 if isinstance(m, dict) and isinstance(m.get('media_key'), str)}
+    media = [deepcopy(all_media[k]) for k in keys if k in all_media]
+    legacy = _wtdq_obj(node.get('legacy'))
+    media_direct = bool(
+        _wtdq_arr(_wtdq_obj(node.get('extended_entities')).get('media')) or
+        _wtdq_arr(_wtdq_obj(node.get('entities')).get('media')) or
+        _wtdq_arr(_wtdq_obj(legacy.get('extended_entities')).get('media')) or
+        _wtdq_arr(_wtdq_obj(legacy.get('entities')).get('media')))
+    # Empty/placeholder nodes do not count as restored tweets.
+    if not (isinstance(text, str) and text.strip()) and not media and not media_direct:
+        return None
+    out = deepcopy(node)
+    # Some old Twitter payloads carry original video/GIF assets only under
+    # extended_entities. Move them to the same v2 includes.media shape that
+    # WTD's quote renderer already knows how to consume.
+    if not keys:
+        original_media = (_wtdq_arr(_wtdq_obj(out.get('extended_entities')).get('media')) or
+                          _wtdq_arr(_wtdq_obj(_wtdq_obj(out.get('legacy')).get('extended_entities')).get('media')) or
+                          _wtdq_arr(_wtdq_obj(out.get('entities')).get('media')) or
+                          _wtdq_arr(_wtdq_obj(_wtdq_obj(out.get('legacy')).get('entities')).get('media')))
+        added_keys = []
+        for original in original_media:
+            if not isinstance(original, dict):
+                continue
+            kind = str(original.get('type') or '')
+            if kind not in ('photo', 'video', 'animated_gif'):
+                continue
+            raw_id = _wtdq_id(original.get('id_str') or original.get('id'))
+            if not raw_id:
+                continue
+            key = str(original.get('media_key') or ('3_' if kind == 'photo' else '7_') + raw_id)
+            url = str(original.get('media_url_https') or original.get('media_url') or '')
+            translated = {'media_key': key, 'type': kind}
+            if kind == 'photo':
+                if not url:
+                    continue
+                translated['url'] = url
+            else:
+                if url:
+                    translated['preview_image_url'] = url
+                variants = []
+                for variant in _wtdq_arr(_wtdq_obj(original.get('video_info')).get('variants')):
+                    if not isinstance(variant, dict):
+                        continue
+                    if not variant.get('url') or variant.get('content_type') != 'video/mp4':
+                        continue
+                    item = {'url': variant['url'], 'content_type': 'video/mp4'}
+                    rate = variant.get('bit_rate', variant.get('bitrate'))
+                    if isinstance(rate, int):
+                        item['bit_rate'] = rate
+                    variants.append(item)
+                if variants:
+                    translated['variants'] = variants
+                elif not url:
+                    continue
+            size = _wtdq_obj(original.get('original_info'))
+            for attr in ('width', 'height'):
+                if isinstance(size.get(attr), int):
+                    translated[attr] = size[attr]
+            if key not in added_keys:
+                media.append(translated)
+                added_keys.append(key)
+        if added_keys:
+            out['attachments'] = {'media_keys': added_keys}
+    # Old API v1 stores author in node.user; WTD quote renderer prefers includes.users.
+    uid = _wtdq_author_id(out)
+    user_context = []
+    if uid:
+        for user in _wtdq_arr(source_inc.get('users')):
+            if isinstance(user, dict) and _wtdq_id(user.get('id') or user.get('id_str')) == uid:
+                user_context.append(deepcopy(user))
+                break
+        if not user_context:
+            core_u = _wtdq_obj(_wtdq_obj(_wtdq_obj(out.get('core')).get('user_results')).get('result'))
+            core_name = _wtdq_obj(core_u.get('core'))
+            old = _wtdq_obj(out.get('user')) or _wtdq_obj(core_u.get('legacy'))
+            name = str(core_name.get('screen_name') or old.get('screen_name') or out.get('screen_name') or '').strip()
+            if name:
+                user_context.append({'id': uid, 'username': name,
+                                     'name': str(core_name.get('name') or old.get('name') or name),
+                                     'profile_image_url': str(old.get('profile_image_url_https') or old.get('profile_image_url') or '')})
+        # Allow v1 node.user to render even without an includes.user profile.
+        old_user = _wtdq_obj(out.get('user'))
+        if old_user and not out.get('screen_name') and old_user.get('screen_name'):
+            out['screen_name'] = str(old_user['screen_name'])
+            out['name'] = str(old_user.get('name') or '')
+    return out, user_context, media
+
+
+def _wtdq_embedded(core, root: dict, qid: str) -> bool:
+    main_url = f'https://twitter.com/i/status/{qid}'
+    # A matching ID is not enough: unexpanded placeholders must not suppress repair.
+    for node in core._find_referenced_tweet_nodes(root, {'referenced_tweets': [{'type': 'quoted', 'id': qid}]}, 'quoted'):
+        if _wtdq_id(core._extract_metadata_from_node(node).get('tweet_id')) == qid:
+            inc = _wtdq_obj(root.get('includes'))
+            fake = {'data': node, 'includes': inc}
+            return _wtdq_source_components(core, fake, qid) is not None
+    return False
+
+
+def _wtdq_merge_context(core, root: dict, components, qid: str) -> bool:
+    """Append a quote + matching users/media. Reject identity/media collisions."""
+    node, people, media = components
+    includes = root.get('includes')
+    if includes is None:
+        includes = {}
+        root['includes'] = includes
+    if not isinstance(includes, dict):
+        raise ValueError('includes is not an object')
+    for key in ('tweets', 'users', 'media'):
+        if key in includes and not isinstance(includes[key], list):
+            raise ValueError('includes.' + key + ' is not an array')
+    tweets = includes.setdefault('tweets', [])
+    users = includes.setdefault('users', [])
+    medias = includes.setdefault('media', [])
+    for t in tweets:
+        if not isinstance(t, dict):
+            continue
+        if _wtdq_id(core._extract_metadata_from_node(t).get('tweet_id')) == qid:
+            raise ValueError('quote ID already present but incomplete (will not overwrite)')
+    existing_users = {_wtdq_id(u.get('id') or u.get('id_str')): u for u in users if isinstance(u, dict)}
+    for u in people:
+        uid = _wtdq_id(u.get('id') or u.get('id_str'))
+        if uid in existing_users:
+            # Existing users (and historical profiles) are never replaced.
+            continue
+        if uid:
+            users.append(u)
+            existing_users[uid] = u
+    existing_media = {str(m.get('media_key')): m for m in medias
+                      if isinstance(m, dict) and m.get('media_key')}
+    for m in media:
+        key = str(m.get('media_key') or '')
+        if not key:
+            continue
+        if key in existing_media:
+            if existing_media[key] != m:
+                raise ValueError('media_key collision: ' + key)
+            continue
+        medias.append(m)
+        existing_media[key] = m
+    tweets.append(node)
+    return True
+
+
+def quote_repair_atomic_save(path: Path, before: bytes, data: dict, backup_dir: Path):
+    """Never overwrite a file that changed; backup exact original bytes once."""
+    new_bytes = (json.dumps(data, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+    check = json.loads(new_bytes)
+    if check != data:
+        raise ValueError('output JSON validation failed')
+    if path.read_bytes() != before:
+        raise RuntimeError('JSON changed during repair; refused to overwrite')
+    original_hash = hashlib.sha256(before).hexdigest()
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    backup = backup_dir / (path.name + '.' + original_hash[:16] + '.bak')
+    if backup.exists():
+        if backup.read_bytes() != before:
+            raise RuntimeError('backup filename collision; refused to overwrite')
+    else:
+        with backup.open('xb') as fh:
+            fh.write(before)
+            fh.flush()
+            os.fsync(fh.fileno())
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile('wb', dir=path.parent, prefix='.quote-repair-',
+                                         suffix='.tmp', delete=False) as fh:
+            temp = Path(fh.name)
+            fh.write(new_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if path.read_bytes() != before:
+            raise RuntimeError('JSON changed before commit; refused to overwrite')
+        os.replace(temp, path)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+
+def repair_quotes_from_snapshot_records(core, records, *, json_dir: Path | None = None, depth: int = 1, scan: bool = False,
+                  local_only: bool = False):
+    """Return counters. depth 1 = direct quotes, depth 2+ = quotes of quotes."""
+    if not 1 <= depth <= 16:
+        raise ValueError('quote depth must be 1..16')
+    counts = Counter()
+    # Build local index before modifications; reject files outside the archive JSON folder.
+    archive_json_dir = Path(json_dir).resolve() if json_dir is not None else (Path(records[0].json_path).parent.resolve() if records else None)
+    if archive_json_dir is not None:
+        core.build_local_tweet_snapshot_index(archive_json_dir)
+    lookups = {}  # shared for all snapshots: id -> downloaded candidate, not editable host
+    for record in records:
+        path = Path(record.json_path)
+        if not path.is_file():
+            continue
+        counts['checked'] += 1
+        try:
+            if path.is_symlink() or path.resolve().parent != archive_json_dir:
+                raise ValueError('JSON is a symlink or outside the selected archive folder')
+            before = path.read_bytes()
+            original = json.loads(before.decode('utf-8-sig'))
+            if not isinstance(original, dict):
+                raise ValueError('not a JSON object')
+            main = core.find_primary_tweet_node(original, record.original_url)
+            expected_id = _wtdq_id(core.parse_snapshot_filename(path.name)[1]) if core.parse_snapshot_filename(path.name) else ''
+            if not isinstance(main, dict) or not expected_id or _wtdq_id(core._extract_metadata_from_node(main).get('tweet_id')) != expected_id:
+                raise ValueError('primary tweet ID cannot be verified')
+            working = deepcopy(original)
+            main = core.find_primary_tweet_node(working, record.original_url)
+            todo = deque([(main, 1)])
+            visited = set()
+            changed = False
+            while todo:
+                node, level = todo.popleft()
+                node_id = _wtdq_id(core._extract_metadata_from_node(node).get('tweet_id'))
+                if level > depth or node_id in visited:
+                    continue
+                visited.add(node_id)
+                supported_edges = set(core._get_referenced_tweet_ids(node, 'quoted'))
+                for qid in _wtdq_quote_ids(core, node):
+                    # WTD's HTML renderer only understands a real quoted edge;
+                    # don't claim success for quote references it cannot display.
+                    if qid not in supported_edges:
+                        counts['unsupported_edge'] += 1
+                        continue
+                    if qid == node_id:
+                        counts['invalid'] += 1
+                        continue
+                    counts['references'] += 1
+                    if _wtdq_embedded(core, working, qid):
+                        counts['already'] += 1
+                    else:
+                        # Presence of an exact-ID but incomplete quote must never
+                        # be clobbered by an unrelated/older snapshot.
+                        if core.find_tweet_node_by_id(working, qid) is not None:
+                            counts['incomplete_existing'] += 1
+                            continue
+                        if qid not in lookups:
+                            found = None
+                            source = ''
+                            for candidate in core.iter_local_snapshot_payloads_for_tweet(
+                                    qid, path.parent, record.timestamp):
+                                item = _wtdq_source_components(core, candidate, qid)
+                                if item:
+                                    found, source = item, 'local'
+                                    break
+                            if not found and not local_only:
+                                counts['wayback_queries'] += 1
+                                hint = core._resolve_referenced_tweet_author_info(working, node, 'quoted', qid)[0]
+                                response, error, wb_source = core.fetch_wayback_tweet_payload(
+                                    qid, hint, record.timestamp)
+                                if response:
+                                    found = _wtdq_source_components(core, response, qid)
+                                    source = 'wayback' if found else ''
+                            # Cache only positive matches: different archived
+                            # snapshots may have different viable Wayback captures.
+                            if found:
+                                lookups[qid] = (found, source)
+                        item, source = lookups.get(qid, (None, ''))
+                        if not item:
+                            counts['missing'] += 1
+                            continue
+                        _wtdq_merge_context(core, working, deepcopy(item), qid)
+                        counts['recovered_' + source] += 1
+                        changed = True
+                    if level < depth:
+                        q_node = core.find_tweet_node_by_id(working, qid)
+                        if isinstance(q_node, dict):
+                            todo.append((q_node, level + 1))
+            if changed:
+                if scan:
+                    counts['would_update'] += 1
+                else:
+                    if working.get('data') != original.get('data'):
+                        raise ValueError('primary data changed; refused to write')
+                    quote_repair_atomic_save(path, before, working, path.parent / '_quote_repair_backups')
+                    counts['updated'] += 1
+            if counts['checked'] % 25 == 0:
+                print(f'引用修复：已检查 {counts["checked"]} 份 JSON，已找到 {counts["recovered_local"] + counts["recovered_wayback"]} 条待补引用。', flush=True)
+        except Exception as exc:
+            counts['errors'] += 1
+            print(f'警告：{path.name} 引用修复跳过：{type(exc).__name__}: {exc}', flush=True)
+    return counts
+
+# WTD_QUOTE_REPAIR_INLINE_V2_END
+
+
 def parse_args() -> argparse.Namespace:
     raw_argv = sys.argv[1:]
     parser = argparse.ArgumentParser(
@@ -7791,6 +8144,13 @@ def parse_args() -> argparse.Namespace:
         type=positive_int,
         metavar="N",
         help="Scan local JSON snapshots, use X API lookup to fill replied-to parent chains to depth N, and write them back to JSON without regenerating HTML.",
+    )
+    mode_group.add_argument(
+        "--repair-quote-depth",
+        dest="repair_quote_depth",
+        type=positive_int,
+        metavar="N",
+        help="Restore missing quoted tweets using local JSON, then Wayback, to nesting depth N (1..16); JSON only.",
     )
     mode_group.add_argument(
         "--x-api-conversations",
@@ -7920,6 +8280,14 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Load X API credentials from this dotenv file. Repeat to try multiple credential sets in order (default: .env).",
     )
+    parser.add_argument(
+        "--quote-repair-scan", action="store_true",
+        help="Read-only quote repair; can query Wayback but writes nothing.",
+    )
+    parser.add_argument(
+        "--quote-local-only", action="store_true",
+        help="Only search local JSON for quoted tweets; do not query Wayback.",
+    )
     args = parser.parse_args()
     args.x_api_reply_chain_depth_explicit = cli_option_was_supplied(raw_argv, "--x-api-reply-chain-depth")
     args.env_files = args.env_file or [".env"]
@@ -7929,6 +8297,7 @@ def parse_args() -> argparse.Namespace:
         or args.html_from_json
         or args.repair_media
         or args.repair_reply_chain_depth
+        or args.repair_quote_depth
         or args.x_api_conversations
         or args.x_api_timeline
     ):
@@ -7947,6 +8316,18 @@ def parse_args() -> argparse.Namespace:
         parser.error("--x-api-timeline can only be used with normal rendering or --json-only")
     if args.x_api_only and not (args.x_api_reply_chain_depth or args.repair_reply_chain_depth or args.x_api_timeline or args.repair_media or args.x_api_conversations):
         parser.error("--x-api-only only applies with X API reply-chain lookup/repair, --x-api-timeline, --x-api-conversations, or --repair-media")
+    if args.quote_repair_scan and not args.repair_quote_depth:
+        parser.error("--quote-repair-scan requires --repair-quote-depth")
+    if args.quote_local_only and not args.repair_quote_depth:
+        parser.error("--quote-local-only requires --repair-quote-depth")
+    if args.repair_quote_depth is not None and not 1 <= args.repair_quote_depth <= 16:
+        parser.error("--repair-quote-depth must be between 1 and 16")
+    if args.repair_quote_depth and args.x_api_reply_chain_depth:
+        parser.error("Quote repair mode cannot also run reply-chain HTML rendering")
+    if args.repair_quote_depth and args.x_api_timeline:
+        parser.error("Quote repair cannot be combined with X API timeline mode")
+    if args.repair_quote_depth and args.x_api_only:
+        parser.error("Quote repair has no X API mode; use --quote-local-only for offline lookup")
     return args
 
 
@@ -8035,7 +8416,7 @@ def main():
         else:
             print("Ordinary Wayback fallback is disabled for X API-backed work; conversation_id root recovery may still use it.", flush=True)
 
-    if args.html_from_json or args.repair_media or args.repair_reply_chain_depth or args.x_api_conversations:
+    if args.html_from_json or args.repair_media or args.repair_reply_chain_depth or args.x_api_conversations or args.repair_quote_depth:
         print(f"Loading local snapshot JSON for @{user}...")
         records = load_snapshot_records(asset_dir, json_dir, user)
         if not records:
@@ -8045,6 +8426,26 @@ def main():
         if not available_records:
             print(f"No JSON snapshot files are present in {json_dir}")
             sys.exit(1)
+        if args.repair_quote_depth:
+            print(f"Found {len(available_records)} local JSON snapshots; repairing quoted tweets (depth {args.repair_quote_depth})...", flush=True)
+            ordered = order_snapshot_records_for_resume(
+                available_records, resume=resume, reverse_resume=args.reverse_resume)
+            stats = repair_quotes_from_snapshot_records(
+                sys.modules[__name__], ordered, json_dir=json_dir, depth=args.repair_quote_depth,
+                scan=args.quote_repair_scan, local_only=args.quote_local_only)
+            print(f"JSON checked: {stats['checked']}; quote references: {stats['references']}; "
+                  f"already embedded: {stats['already']}; "
+                  f"recovered local: {stats['recovered_local']}; "
+                  f"recovered Wayback: {stats['recovered_wayback']}; "
+                  f"missing: {stats['missing']}; incomplete preserved: {stats['incomplete_existing']}; "
+                  f"errors: {stats['errors']}.")
+            print((f"Read-only scan: {stats['would_update']} JSON would be updated."
+                   if args.quote_repair_scan else f"Updated {stats['updated']} JSON files."))
+            if not args.quote_repair_scan and stats['updated']:
+                print('引用上下文已更新；运行 --html-from-json 可下载媒体并重新生成 HTML。')
+            if stats['errors']:
+                raise SystemExit(3)
+            return
         if args.repair_media:
             print(f"Found {len(available_records)} local JSON snapshots. Repairing missing media...")
             total_jobs, missing_before, repaired_count, missing_after = repair_missing_media_from_snapshot_records(
