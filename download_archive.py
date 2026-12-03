@@ -7971,25 +7971,17 @@ def _wtdq_merge_context(core, root: dict, components, qid: str) -> bool:
     return True
 
 
-def quote_repair_atomic_save(path: Path, before: bytes, data: dict, backup_dir: Path):
-    """Never overwrite a file that changed; backup exact original bytes once."""
+def quote_repair_atomic_save(path: Path, before: bytes, data: dict, backup_dir: Path | None = None):
+    """Verify original bytes, then atomically save repaired JSON without backups.
+
+    Keep the fourth parameter for compatibility with existing importer callers.
+    """
     new_bytes = (json.dumps(data, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
     check = json.loads(new_bytes)
     if check != data:
         raise ValueError('output JSON validation failed')
     if path.read_bytes() != before:
         raise RuntimeError('JSON changed during repair; refused to overwrite')
-    original_hash = hashlib.sha256(before).hexdigest()
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    backup = backup_dir / (path.name + '.' + original_hash[:16] + '.bak')
-    if backup.exists():
-        if backup.read_bytes() != before:
-            raise RuntimeError('backup filename collision; refused to overwrite')
-    else:
-        with backup.open('xb') as fh:
-            fh.write(before)
-            fh.flush()
-            os.fsync(fh.fileno())
     temp = None
     try:
         with tempfile.NamedTemporaryFile('wb', dir=path.parent, prefix='.quote-repair-',
@@ -8101,7 +8093,7 @@ def repair_quotes_from_snapshot_records(core, records, *, json_dir: Path | None 
                 else:
                     if working.get('data') != original.get('data'):
                         raise ValueError('primary data changed; refused to write')
-                    quote_repair_atomic_save(path, before, working, path.parent / '_quote_repair_backups')
+                    quote_repair_atomic_save(path, before, working, None)
                     counts['updated'] += 1
             if counts['checked'] % 25 == 0:
                 print(f'引用修复：已检查 {counts["checked"]} 份 JSON，已找到 {counts["recovered_local"] + counts["recovered_wayback"]} 条待补引用。', flush=True)
