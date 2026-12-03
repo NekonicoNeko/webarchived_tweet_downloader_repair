@@ -14,12 +14,15 @@ HTML生成已适配下级回复独立归档
 
 browser_response_import  
 用于将从浏览器response获取的TweetDetailGraphQL数据导入webarchived_tweet_downloader归档（已适配新版x-web提供的GraphQL JSON、WaybackTweetHTMLCapture JSON）  
-导入后会自动根据新导入的上级推文修复已存在的下级回复的上级回复链，并执行WTD的修复失效引用推文、修复缺失上级回复链、媒体下载、重新生成 HTML 和索引流程
+导入后会自动根据新导入的上级推文修复已存在的下级回复的上级回复链，并执行WTD的修复失效引用推文、修复缺失上级回复链、媒体下载、重新生成 HTML 和索引流程  
+含补录媒体索引功能
 
 python "browser_response_import.py" username "response.txt"  
-支持txt/json/多个文件/文件夹
+支持txt/json/多个文件/文件夹  
+python "browser_response_import.py" username media "图片文件名" index "原始媒体URL"  
+补录手动补充的媒体的索引
 
-python "browser_response_import.py" scan username "response.txt"（或--scan）  
+--scan  
 只读预览
 
 --exclude-ids tweetid  
