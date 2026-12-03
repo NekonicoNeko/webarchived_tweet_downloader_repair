@@ -41,7 +41,7 @@ python "browser_response_import.py" scan username "response.txt"（或--scan）
 允许修复时使用已配置的 X Developer API
 
 --repair-existing-context  
-修复导入器已导入的推文的上级回复链中缺失本地已有的上级回复的问题（de旧版本的bug用，只有用旧版本导入过的才需要跑，现在已经没这个bug了）
+修复导入器已导入的推文的上级回复链中缺失本地已有的上级的问题（de旧版本的bug用，只有用旧版本导入过的才需要跑，现在已经没这个bug了）
 
 支持--json-only、--workers N、--help
 
