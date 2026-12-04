@@ -29,11 +29,11 @@ python "browser_response_import.py" username "response.txt"
    ├─ 从本地 JSON 查找缺失的上级回复/引用  
    └─ 补全能够验证的上级回复链/引用  
         ↓  
-④ 保存新推文 JSON  
+④ 利用新导入的数据自动修复本地旧回复/引用  
         ↓  
-⑤ 更新 snapshots.json  
+⑤ 保存新推文 JSON  
         ↓  
-⑥ 利用新导入的数据自动修复本地旧回复/引用  
+⑥ 更新 snapshots.json  
         ↓  
 ⑦ 自动从Wayback修复新导入内容仍然缺缺失的引用推文  
         ↓  
