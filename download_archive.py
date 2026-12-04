@@ -7757,6 +7757,7 @@ def should_load_x_api_auths(args: argparse.Namespace) -> bool:
         or args.repair_reply_chain_depth
         or args.x_api_timeline
         or args.x_api_conversations
+        or (args.repair_quote_depth and not args.quote_local_only)
     )
 
 
@@ -7999,8 +8000,13 @@ def quote_repair_atomic_save(path: Path, before: bytes, data: dict, backup_dir: 
 
 
 def repair_quotes_from_snapshot_records(core, records, *, json_dir: Path | None = None, depth: int = 1, scan: bool = False,
-                  local_only: bool = False):
-    """Return counters. depth 1 = direct quotes, depth 2+ = quotes of quotes."""
+                  local_only: bool = False, x_api_auth=None, x_api_access_index: dict | None = None,
+                  use_wayback: bool = True):
+    """Return counters. depth 1 = direct quotes, depth 2+ = quotes of quotes.
+
+    Source order matches reply-chain repair: local JSON, Wayback, then X API.
+    X API is attempted only with configured credentials and when local_only is false.
+    """
     if not 1 <= depth <= 16:
         raise ValueError('quote depth must be 1..16')
     counts = Counter()
@@ -8064,14 +8070,21 @@ def repair_quotes_from_snapshot_records(core, records, *, json_dir: Path | None 
                                 if item:
                                     found, source = item, 'local'
                                     break
-                            if not found and not local_only:
+                            hint = core._resolve_referenced_tweet_author_info(working, node, 'quoted', qid)[0]
+                            if not found and not local_only and use_wayback:
                                 counts['wayback_queries'] += 1
-                                hint = core._resolve_referenced_tweet_author_info(working, node, 'quoted', qid)[0]
                                 response, error, wb_source = core.fetch_wayback_tweet_payload(
                                     qid, hint, record.timestamp)
                                 if response:
                                     found = _wtdq_source_components(core, response, qid)
                                     source = 'wayback' if found else ''
+                            if not found and not local_only and core.normalize_x_api_auths(x_api_auth):
+                                counts['x_api_queries'] += 1
+                                response, error, api_source = core.fetch_x_api_tweet_payload_with_auths(
+                                    x_api_auth, qid, access_index=x_api_access_index, author_hint=hint)
+                                if response:
+                                    found = _wtdq_source_components(core, response, qid)
+                                    source = 'x_api' if found else ''
                             # Cache only positive matches: different archived
                             # snapshots may have different viable Wayback captures.
                             if found:
@@ -8096,7 +8109,8 @@ def repair_quotes_from_snapshot_records(core, records, *, json_dir: Path | None 
                     quote_repair_atomic_save(path, before, working, None)
                     counts['updated'] += 1
             if counts['checked'] % 25 == 0:
-                print(f'引用修复：已检查 {counts["checked"]} 份 JSON，已找到 {counts["recovered_local"] + counts["recovered_wayback"]} 条待补引用。', flush=True)
+                recovered = counts['recovered_local'] + counts['recovered_wayback'] + counts['recovered_x_api']
+                print(f'引用修复：已检查 {counts["checked"]} 份 JSON，成功补回引用推文 {recovered} 条，仍缺 {counts["missing"]} 条。', flush=True)
         except Exception as exc:
             counts['errors'] += 1
             print(f'警告：{path.name} 引用修复跳过：{type(exc).__name__}: {exc}', flush=True)
@@ -8142,7 +8156,7 @@ def parse_args() -> argparse.Namespace:
         dest="repair_quote_depth",
         type=positive_int,
         metavar="N",
-        help="Restore missing quoted tweets using local JSON, then Wayback, to nesting depth N (1..16); JSON only.",
+        help="Restore missing quoted tweets using local JSON, then Wayback, then X API when credentials are configured; depth 1..16; JSON only.",
     )
     mode_group.add_argument(
         "--x-api-conversations",
@@ -8259,7 +8273,7 @@ def parse_args() -> argparse.Namespace:
         "--no-wayback-fallback",
         dest="x_api_only",
         action="store_true",
-        help="For X API-backed work, use local JSON and X API only for ordinary missing parents; conversation_id root recovery may still query Wayback.",
+        help="For X API-backed work including quote/reply repair, use local JSON and X API without ordinary Wayback fallback; conversation_id root recovery may still query Wayback.",
     )
     parser.add_argument(
         "--x-bearer-token-env",
@@ -8274,11 +8288,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--quote-repair-scan", action="store_true",
-        help="Read-only quote repair; can query Wayback but writes nothing.",
+        help="Read-only quote repair; may query Wayback and X API (API requests may be billed), but never writes archive files.",
     )
     parser.add_argument(
         "--quote-local-only", action="store_true",
-        help="Only search local JSON for quoted tweets; do not query Wayback.",
+        help="Only search local JSON for quoted tweets; do not query Wayback or X API.",
     )
     args = parser.parse_args()
     args.x_api_reply_chain_depth_explicit = cli_option_was_supplied(raw_argv, "--x-api-reply-chain-depth")
@@ -8306,8 +8320,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("--x-api-reply-chain-depth only applies while rendering HTML")
     if args.x_api_timeline and (args.html_from_json or args.repair_media or args.repair_reply_chain_depth or args.x_api_conversations):
         parser.error("--x-api-timeline can only be used with normal rendering or --json-only")
-    if args.x_api_only and not (args.x_api_reply_chain_depth or args.repair_reply_chain_depth or args.x_api_timeline or args.repair_media or args.x_api_conversations):
-        parser.error("--x-api-only only applies with X API reply-chain lookup/repair, --x-api-timeline, --x-api-conversations, or --repair-media")
+    if args.x_api_only and not (args.x_api_reply_chain_depth or args.repair_reply_chain_depth or args.repair_quote_depth or args.x_api_timeline or args.repair_media or args.x_api_conversations):
+        parser.error("--x-api-only only applies with X API reply-chain/quote lookup or repair, --x-api-timeline, --x-api-conversations, or --repair-media")
     if args.quote_repair_scan and not args.repair_quote_depth:
         parser.error("--quote-repair-scan requires --repair-quote-depth")
     if args.quote_local_only and not args.repair_quote_depth:
@@ -8318,8 +8332,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("Quote repair mode cannot also run reply-chain HTML rendering")
     if args.repair_quote_depth and args.x_api_timeline:
         parser.error("Quote repair cannot be combined with X API timeline mode")
-    if args.repair_quote_depth and args.x_api_only:
-        parser.error("Quote repair has no X API mode; use --quote-local-only for offline lookup")
+    if args.repair_quote_depth and args.x_api_only and args.quote_local_only:
+        parser.error("--quote-local-only cannot be combined with --x-api-only")
     return args
 
 
@@ -8362,7 +8376,8 @@ def main():
             elif args.x_api_conversations:
                 flag_name = "--x-api-conversations"
             else:
-                flag_name = "--repair-reply-chain-depth" if args.repair_reply_chain_depth else "--x-api-reply-chain-depth"
+                flag_name = ("--repair-quote-depth" if args.repair_quote_depth else
+                             "--repair-reply-chain-depth" if args.repair_reply_chain_depth else "--x-api-reply-chain-depth")
             fallback_detail = (
                 "using local JSON only; ordinary Wayback fallback is disabled."
                 if args.x_api_only
@@ -8373,6 +8388,13 @@ def main():
                 f"{fallback_detail}",
                 flush=True,
             )
+    if args.repair_quote_depth and not args.quote_local_only:
+        auth_description = "; ".join(auth.describe() for auth in x_api_auths) if x_api_auths else "no X API credentials"
+        print(
+            f"X API quote repair fallback: depth {args.repair_quote_depth}, "
+            f"min interval {X_API_MIN_INTERVAL_SECONDS:g}s ({auth_description}).",
+            flush=True,
+        )
     if args.repair_reply_chain_depth:
         auth_description = "; ".join(auth.describe() for auth in x_api_auths) if x_api_auths else "no X API credentials"
         print(
@@ -8424,11 +8446,16 @@ def main():
                 available_records, resume=resume, reverse_resume=args.reverse_resume)
             stats = repair_quotes_from_snapshot_records(
                 sys.modules[__name__], ordered, json_dir=json_dir, depth=args.repair_quote_depth,
-                scan=args.quote_repair_scan, local_only=args.quote_local_only)
+                scan=args.quote_repair_scan, local_only=args.quote_local_only,
+                x_api_auth=x_bearer_token, x_api_access_index=x_api_access_index,
+                use_wayback=not args.x_api_only)
+            if stats['x_api_queries'] and not args.quote_repair_scan:
+                write_x_api_access_index(asset_dir, x_api_access_index)
             print(f"JSON checked: {stats['checked']}; quote references: {stats['references']}; "
                   f"already embedded: {stats['already']}; "
                   f"recovered local: {stats['recovered_local']}; "
                   f"recovered Wayback: {stats['recovered_wayback']}; "
+                  f"recovered X API: {stats['recovered_x_api']}; "
                   f"missing: {stats['missing']}; incomplete preserved: {stats['incomplete_existing']}; "
                   f"errors: {stats['errors']}.")
             print((f"Read-only scan: {stats['would_update']} JSON would be updated."
