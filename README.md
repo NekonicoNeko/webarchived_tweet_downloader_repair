@@ -20,28 +20,28 @@ browser_response_import
 python "browser_response_import.py" username "response.txt"  
 支持导入txt/json/多个文件/文件夹
 
-① 读取并解析 Response
-        ↓
-② 验证推文并转换 JSON 数据
-        ↓
-③ 整理新导入 Response 的回复链关系
-   ├─ 检查本次 Response 中的上级回复
-   ├─ 从本地 JSON 查找缺失的上级回复
-   └─ 补全能够验证的上级回复链
-        ↓
-④ 保存新推文 JSON
-        ↓
-⑤ 更新 snapshots.json
-        ↓
-⑥ 利用新导入的数据自动修复本地旧回复
-        ↓
-⑦ 自动修复缺失的引用推文
-        ↓
-⑧ 自动修复缺失的上级回复链
-        ↓
-⑨ 处理缺失媒体
-        ↓
-⑩ 生成 HTML 和索引
+① 读取并解析 Response  
+        ↓  
+② 验证推文并转换 JSON 数据  
+        ↓  
+③ 整理新导入 Response 的回复链关系  
+   ├─ 检查本次 Response 中的上级回复  
+   ├─ 从本地 JSON 查找缺失的上级回复  
+   └─ 补全能够验证的上级回复链  
+        ↓  
+④ 保存新推文 JSON  
+        ↓  
+⑤ 更新 snapshots.json  
+        ↓  
+⑥ 利用新导入的数据自动修复本地旧回复  
+        ↓  
+⑦ 自动修复缺失的引用推文  
+        ↓  
+⑧ 自动修复缺失的上级回复链  
+        ↓  
+⑨ 处理缺失媒体  
+        ↓  
+⑩ 生成 HTML 和索引  
 
 --scan  
 只读预览
