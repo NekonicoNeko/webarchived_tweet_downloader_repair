@@ -23,9 +23,11 @@ the WTD HTML bundle (five archive views + index).
 Explicit `scan` or `--scan` is read-only. `--json-only` intentionally skips
 media download and HTML generation, and skip the new online quote/reply repair.
 
-Save the target account's captured timeline posts AND all captured descendants
-of its posts as individual WTD snapshots, even when other
-users authored those replies. Preserve actual author identities and reply-parent IDs.
+Save the target account's captured posts as independent WTD snapshots.
+Independently archive ALL captured descendant replies in a verified target
+conversation, at any depth, unless that specific reply has received a verified
+reply from the target. Such answered replies stay as reply-chain context.
+Preserve actual authors, parent IDs and all other descendant branches.
 Where a verified target-authored root is captured, also include replies with the
 same conversation_id even if an intermediate parent was not loaded in the input.
 When no target-authored tweet was captured, trust only verified root snapshots
@@ -46,11 +48,13 @@ or unverifiable root. Missing ancestors are checked against real, valid local
 WTD primary JSON before any warning is issued. Only affected source response FILENAMES are displayed,
 without full Windows paths or per-tweet field dumps. All relationships and
 source paths remain preserved internally. Local parent JSON may enrich new imports.
-After a successful import, existing replies and quotes referencing newly imported
-posts are repaired from the captured Response (local-only, no network).
---exclude-ids suppresses only independent snapshot output for selected tweet IDs.
-Those tweets may still be present as parent/quote context inside other JSON files;
-pre-existing WTD snapshots are never deleted or altered by this option.
+Before saving new snapshots, prepare verified existing JSON reply/quote repairs
+from this Response; commit those repairs during the JSON save phase, not online.
+--exclude-ids excludes those IDs from ALL new data processing: no standalone
+snapshots, no newly embedded reply/quote content, no post-import recovery of
+those IDs. Previously saved files are never deleted by this option.
+A captured tweet matching a pre-existing local reply/quote reference is
+accepted as context in normal import, without creating a standalone snapshot.
 Full import auto-runs Wayback/optional X API quote + reply repairs on newly added
 snapshots only, before media and HTML. --no-post-repair disables the online
 stages; scan/--json-only never trigger them.
@@ -569,6 +573,87 @@ def choose_conversation_posts(
     return selected, roles, counts
 
 
+def classify_context_only_foreign_replies(core, selected: dict[str, dict],
+                                          target_author_id: str,
+                                          existing: dict[str, Path],
+                                          candidates: list,
+                                          pending_updates: dict
+                                          ) -> tuple[set[str], dict[str, str]]:
+    """Suppress foreign descendants ALREADY EMBEDDED in target reply ancestry.
+
+    A target reply to C covers C AND all consecutive actual ancestors (B, ...)
+    present in that target-authored independent JSON. Do not infer coverage
+    from the mere existence of a reply edge or a conversation ID. D, a child
+    of C not on the target's ancestry path, remains independently eligible.
+
+    Examine both ③'s validated new target snapshots and ⑥'s prepared existing
+    target JSON. Never suppress a foreign candidate on the strength of a
+    target snapshot that failed conversion or an unverified/missing ancestor.
+    """
+    embedded_in_target: set[str] = set()
+    for tid, payload, _ts, url, _dest, *_ in candidates:
+        if valid_id(obj(payload.get('data')).get('author_id')) != target_author_id:
+            continue
+        if valid_id(obj(payload.get('data')).get('id')) != tid:
+            continue
+        embedded_in_target.update(_reply_stage_real_ancestor_ids(core, payload, url))
+
+    for path in sorted(set(existing.values())):
+        payload = (pending_updates[path][1] if path in pending_updates
+                   else core.load_snapshot_json(path))
+        identity = (_primary_reply_identity(core, payload, path)
+                    if isinstance(payload, dict) else None)
+        if not identity:
+            continue
+        tid, _parent_id, _timestamp, url = identity
+        primary = core.find_primary_tweet_node(payload, url)
+        if not isinstance(primary, dict):
+            continue
+        if valid_id(core._extract_metadata_from_node(primary).get('author_id')) != target_author_id:
+            continue
+        embedded_in_target.update(_reply_stage_real_ancestor_ids(core, payload, url))
+
+    # Only NEW foreign independent candidates are suppressed. Existing
+    # standalone JSON remain untouched; removing them is never implicit.
+    ids = {tid for tid, *_ in candidates
+           if tid in embedded_in_target and tid in selected
+           and user_id(selected[tid]) != target_author_id}
+    return ids, {tid: '已完整嵌入目标账号回复链' for tid in ids}
+
+
+def find_local_context_source_ids(core, json_dir: Path, graph_posts: dict[str, dict],
+                                  existing: dict[str, Path]) -> set[str]:
+    """Detect exact locally referenced response IDs, not mentions or coincidences.
+
+    Only verified primary local JSON participate; embedded tweets can add
+    valid edges without turning them into standalone archived snapshots.
+    """
+    source_ids = set(graph_posts)
+    if not source_ids or not existing:
+        return set()
+    referenced: set[str] = set()
+    for path in sorted(set(existing.values())):
+        payload = core.load_snapshot_json(path)
+        identity = (_primary_reply_identity(core, payload, path)
+                    if isinstance(payload, dict) else None)
+        if not identity:
+            continue
+        primary = core.find_primary_tweet_node(payload, identity[3])
+        if not isinstance(primary, dict):
+            continue
+        nodes = [primary] + [obj(node) for node in sequence(obj(payload.get('includes')).get('tweets'))]
+        for node in nodes:
+            if not node:
+                continue
+            refs = set(core._get_referenced_tweet_ids(node, 'quoted'))
+            refs.update(core._get_referenced_tweet_ids(node, 'replied_to'))
+            referenced.update(refs & source_ids)
+        for _, pid in _embedded_reply_parent_ids(core, payload):
+            if pid in source_ids:
+                referenced.add(pid)
+    return referenced
+
+
 def collect_response_files(paths: list[str]) -> list[Path]:
     found = []
     seen = set()
@@ -841,8 +926,10 @@ def convert_tweet(tweet: dict) -> tuple[dict, list[dict]]:
     return out, media
 
 
-def build_payload(main: dict, all_posts: dict[str, dict], core=None, archive_user: str = '') -> dict:
+def build_payload(main: dict, all_posts: dict[str, dict], core=None, archive_user: str = '',
+                  excluded_ids: set[str] | None = None) -> dict:
     main_id = tweet_id(main)
+    excluded_ids = excluded_ids or set()
     related: dict[str, dict] = {main_id: main}
     # Only quote cards and direct reply ancestry; not unrelated timeline siblings.
     def add_quotes(t: dict, depth=0):
@@ -850,7 +937,7 @@ def build_payload(main: dict, all_posts: dict[str, dict], core=None, archive_use
             return
         q = obj(obj(t.get('quoted_status_result')).get('result'))
         qid = tweet_id(q)
-        if qid and qid not in related:
+        if qid and qid not in related and qid not in excluded_ids:
             related[qid] = q
             add_quotes(q, depth+1)
     add_quotes(main)
@@ -859,7 +946,7 @@ def build_payload(main: dict, all_posts: dict[str, dict], core=None, archive_use
     current = main
     while True:
         parent_id = valid_id(obj(current.get('legacy')).get('in_reply_to_status_id_str'))
-        if not parent_id or parent_id in seen or len(ancestor_ids) >= 32:
+        if not parent_id or parent_id in excluded_ids or parent_id in seen or len(ancestor_ids) >= 32:
             break
         seen.add(parent_id)
         parent = all_posts.get(parent_id)
@@ -978,8 +1065,10 @@ class LocalContextResolver:
     (e.g. a root preserved inside a reply payload without a standalone snapshot).
     No source JSON is ever modified by this resolver.
     """
-    def __init__(self, core, json_dir: Path, existing: dict[str, Path]):
+    def __init__(self, core, json_dir: Path, existing: dict[str, Path],
+                 *, blocked_ids: set[str] | None = None):
         self.core, self.json_dir, self.existing = core, json_dir, existing
+        self.blocked_ids = blocked_ids or set()
         self.by_id: dict[str, tuple | None] = {}
         self.embedded_paths: dict[str, Path] = {}
         self.embedded_cache_paths: dict[str, tuple[Path, str, int]] = {}
@@ -1013,7 +1102,7 @@ class LocalContextResolver:
                         self.embedded_cache_paths[tid] = (path, key, index)
 
     def get(self, tid: str):
-        if not tid:
+        if not tid or tid in self.blocked_ids:
             return None
         if tid in self.by_id:
             return self.by_id[tid]
@@ -1081,6 +1170,9 @@ def enrich_reply_context(payload: dict, graph_posts: dict[str, dict],
     for _ in range(32):
         parent_id = _reply_parent_id(current)
         if not parent_id:
+            break
+        if parent_id in resolver.blocked_ids:
+            gap = parent_id
             break
         if parent_id in seen:
             gap = parent_id
@@ -1211,7 +1303,7 @@ def enrich_quote_context(payload: dict, graph_posts: dict[str, dict],
         seen.add((tid, level))
         supported = set(core._get_referenced_tweet_ids(node, 'quoted'))
         for qid in core._wtdq_quote_ids(core, node):
-            if qid not in supported or qid == tid:
+            if qid in resolver.blocked_ids or qid not in supported or qid == tid:
                 continue
             if core._wtdq_embedded(core, payload, qid):
                 qnode = core.find_tweet_node_by_id(payload, qid)
@@ -1241,31 +1333,6 @@ def enrich_quote_context(payload: dict, graph_posts: dict[str, dict],
     return len(recovered), missing
 
 
-def _write_enriched_existing_json(core, path: Path, old: dict, enriched: dict, tid: str):
-    """Persist verified context-only improvement atomically, no .bak files."""
-    if obj(old.get('data')) != obj(enriched.get('data')):
-        raise ImportErrorSafe(f'推文 {tid} 的正文发生变化，已拒绝修复')
-    primary = obj(enriched.get('data'))
-    # Raw Wayback/GraphQL payloads may have a non-tweet `data.id` wrapper.
-    if valid_id(primary.get('author_id')) and valid_id(primary.get('id')) != tid:
-        raise ImportErrorSafe(f'推文 {tid} 的主推文 ID 不匹配，已拒绝修复')
-    tmp = None
-    try:
-        with tempfile.NamedTemporaryFile('w', dir=path.parent, encoding='utf-8',
-                                         prefix='.context-', suffix='.tmp',
-                                         delete=False) as fh:
-            tmp = Path(fh.name)
-            json.dump(enriched, fh, ensure_ascii=False, indent=2)
-            fh.write('\n')
-            fh.flush()
-            os.fsync(fh.fileno())
-        check = core.load_snapshot_json(tmp)
-        if not isinstance(check, dict) or check != enriched:
-            raise ImportErrorSafe(f'推文 {tid} 的临时 JSON 校验失败，原文件未动')
-        os.replace(tmp, path)
-    finally:
-        if tmp is not None:
-            tmp.unlink(missing_ok=True)
 
 
 # --- v16: automatically refresh previously archived child replies after a new parent import ---
@@ -1336,80 +1403,8 @@ def _embedded_reply_parent_ids(core, payload: dict):
                 yield tid, parent
 
 
-def find_affected_existing_descendants(core, json_dir: Path, imported_ids: set[str],
-                                       imported_paths: set[Path]) -> list[tuple[Path, str, str]]:
-    """Find descendants via primary tweet IDs and verified embedded intermediate links.
-
-    A new root A -> embedded-only intermediate B -> existing child C is included
-    even when B has no standalone JSON. Only C's real primary snapshot is edited.
-    """
-    if not imported_ids:
-        return []
-    primary_by_id: dict[str, list[tuple[Path, str, str]]] = defaultdict(list)
-    edge_claims: dict[str, set[str]] = defaultdict(set)
-    for path in sorted(json_dir.glob('*.json')):
-        if path in imported_paths:
-            continue
-        payload = core.load_snapshot_json(path)
-        if not isinstance(payload, dict):
-            continue
-        identity = _primary_reply_identity(core, payload, path)
-        if not identity:
-            continue
-        tid, parent_id, ts, url = identity
-        primary_by_id[tid].append((path, tid, url))
-        if parent_id and parent_id != tid:
-            edge_claims[tid].add(parent_id)
-        for child_id, ancestor_id in _embedded_reply_parent_ids(core, payload):
-            edge_claims[child_id].add(ancestor_id)
-
-    # Reject contradictory parent edges for the SAME tweet ID, rather than
-    # making an ambiguous cross-conversation association.
-    children: dict[str, set[str]] = defaultdict(set)
-    for tid, parents in edge_claims.items():
-        if len(parents) == 1:
-            children[next(iter(parents))].add(tid)
-    pending = deque(sorted(imported_ids, key=int))
-    reachable = set(imported_ids)
-    while pending:
-        ancestor = pending.popleft()
-        for child in sorted(children.get(ancestor, ()), key=int):
-            if child not in reachable:
-                reachable.add(child)
-                pending.append(child)
-    result = []
-    for tid in sorted(reachable - imported_ids, key=int):
-        result.extend(primary_by_id.get(tid, []))
-    return sorted(result, key=lambda item: item[0])
 
 
-def _verified_v2_ancestor_ids(payload: dict) -> set[str]:
-    """Return only consecutive, identity-consistent ancestors of the main tweet."""
-    primary = obj(payload.get('data'))
-    included = {valid_id(obj(x).get('id')): obj(x)
-                for x in sequence(obj(payload.get('includes')).get('tweets'))
-                if valid_id(obj(x).get('id'))}
-    seen = {valid_id(primary.get('id'))}
-    confirmed = set()
-    current = primary
-    for _ in range(32):
-        parent_id = _reply_parent_id(current)
-        if not parent_id or parent_id in seen:
-            break
-        parent = included.get(parent_id)
-        if not parent:
-            break
-        claimed_author = valid_id(current.get('in_reply_to_user_id'))
-        if claimed_author and claimed_author != valid_id(parent.get('author_id')):
-            break
-        claimed_conv = valid_id(current.get('conversation_id'))
-        actual_conv = valid_id(parent.get('conversation_id'))
-        if claimed_conv and actual_conv and claimed_conv != actual_conv:
-            break
-        confirmed.add(parent_id)
-        seen.add(parent_id)
-        current = parent
-    return confirmed
 
 
 def _clear_resolved_cached_errors(payload: dict, verified_ids: set[str]) -> int:
@@ -1458,45 +1453,6 @@ def _strip_nested_cache_from_new_chain_posts(before: dict, after: dict) -> None:
             embedded.pop('_pale_fire', None)
 
 
-def _descendant_context_ids(core, payload: dict) -> set[str]:
-    """Identify actual embedded tweet payloads, NOT mere IDs in reply references.
-
-    Used for reporting only. A new reference string without tweet content is
-    never counted as a recovered ancestor.
-    """
-    found: set[str] = set()
-    main_id = valid_id(obj(payload.get('data')).get('id'))
-    for raw in sequence(obj(payload.get('includes')).get('tweets')):
-        node = obj(raw)
-        tid = valid_id(node.get('id'))
-        if tid and valid_id(node.get('author_id')) and (
-                string(node.get('text') or obj(node.get('note_tweet')).get('text')).strip()
-                or sequence(obj(node.get('attachments')).get('media_keys'))):
-            found.add(tid)
-    caches = obj(obj(payload.get('_pale_fire')).get('x_api_reply_chains'))
-    for entry in caches.values():
-        for post in sequence(obj(entry).get('posts')):
-            item = obj(post)
-            tid = valid_id(item.get('id'))
-            cached_payload = obj(item.get('payload'))
-            if not tid or not cached_payload:
-                continue
-            node = obj(cached_payload.get('data'))
-            if valid_id(node.get('id')) != tid:
-                # WTD can cache other source formats; verify the real tweet
-                # identity rather than treating a cache index as tweet data.
-                try:
-                    primary = core.find_primary_tweet_node(
-                        cached_payload, core.reconstruct_original_url('i', tid))
-                    if not isinstance(primary, dict):
-                        continue
-                    if valid_id(core._extract_metadata_from_node(primary).get('tweet_id')) != tid:
-                        continue
-                except (AttributeError, TypeError, ValueError, KeyError):
-                    continue
-            found.add(tid)
-    found.discard(main_id)
-    return found
 
 
 def _descendant_cached_errors(payload: dict) -> set[tuple[str, str]]:
@@ -1522,262 +1478,126 @@ def _strip_cache_times_for_report(value: dict) -> dict:
     return result
 
 
-def _summarize_descendant_change(core, before: dict, after: dict, tid: str) -> dict:
-    """Classify WHAT changed in JSON. Does not influence the actual repair.
 
-    Labels can overlap: adding a missing ancestor often updates a cache too.
-    Never infer the previous HTML display state from a JSON diff.
+
+def _read_pending_or_local(core, path: Path, pending: dict) -> tuple[dict, bytes]:
+    """Return latest prepared JSON and immutable original bytes for a local file."""
+    path = Path(path)
+    if path in pending:
+        before, candidate = pending[path]
+        if path.read_bytes() != before:
+            raise ImportErrorSafe('修复准备期间原 JSON 发生变化，拒绝覆盖')
+        return deepcopy(candidate), before
+    before = path.read_bytes()
+    value = core.load_snapshot_json(path)
+    if not isinstance(value, dict) or json.loads(before.decode('utf-8-sig')) != value:
+        raise ImportErrorSafe('旧 JSON 格式异常或检查期间发生变化')
+    return value, before
+
+
+def _queue_existing_change(core, path: Path, before: bytes, current: dict,
+                           revised: dict, pending: dict) -> None:
+    if current == revised:
+        return
+    if current.get('data') != revised.get('data'):
+        raise ImportErrorSafe('修复修改了原有主推文，拒绝保存')
+    if path.read_bytes() != before:
+        raise ImportErrorSafe('准备修复时旧 JSON 已变化，拒绝覆盖')
+    pending[path] = (before, deepcopy(revised))
+
+
+def _append_verified_reply_sources(core, payload: dict, url: str,
+                                   source_components: dict[str, tuple]) -> None:
+    """Append only exact, directly linked supplied reply ancestors.
+
+    Support both WTD v2 and older v1/GraphQL primary records. Never guess an
+    ancestor, overwrite existing embedded content, or look up unrelated posts.
+    The final caller verifies all additions with _verified_reply_update().
     """
-    before_ids = _descendant_context_ids(core, before)
-    after_ids = _descendant_context_ids(core, after)
-    newly_embedded = sorted(after_ids - before_ids, key=int)
-    removed_embedded = sorted(before_ids - after_ids, key=int)
-    old_errors = _descendant_cached_errors(before)
-    new_errors = _descendant_cached_errors(after)
-    disappeared = old_errors - new_errors
-    verified = after_ids | _verified_v2_ancestor_ids(after)
-    cleared = sorted({failed for _, failed in disappeared if failed in verified}, key=int)
-    unverified_error_removals = sorted({failed for _, failed in disappeared if failed not in verified}, key=int)
-    before_chains = obj(obj(before.get('_pale_fire')).get('x_api_reply_chains'))
-    after_chains = obj(obj(after.get('_pale_fire')).get('x_api_reply_chains'))
-    cache_changed = before_chains != after_chains
-    only_timestamp = (cache_changed and _strip_cache_times_for_report(before)
-                      == _strip_cache_times_for_report(after))
-    # Anything outside embedded tweets and the WTD reply cache is described
-    # separately, e.g. users/media context, rather than misreported as a cache.
-    def without_reply_context(data):
-        doc = deepcopy(data)
-        if isinstance(doc.get('includes'), dict):
-            doc['includes'].pop('tweets', None)
-            if not doc['includes']:
-                doc.pop('includes', None)
-        if isinstance(doc.get('_pale_fire'), dict):
-            doc['_pale_fire'].pop('x_api_reply_chains', None)
-            if not doc['_pale_fire']:
-                doc.pop('_pale_fire', None)
-        return doc
-    unrelated_context_changed = without_reply_context(before) != without_reply_context(after)
-    # Presence of the same tweet ID in both JSONs does not prove its content
-    # unchanged; report such replacements as changes, NOT as missing tweets.
-    prior_included = {valid_id(obj(x).get('id')): obj(x)
-                      for x in sequence(obj(before.get('includes')).get('tweets'))
-                      if valid_id(obj(x).get('id'))}
-    after_included = {valid_id(obj(x).get('id')): obj(x)
-                      for x in sequence(obj(after.get('includes')).get('tweets'))
-                      if valid_id(obj(x).get('id'))}
-    embedded_changed = (prior_included != after_included and not newly_embedded)
-    return {
-        'tweet_id': tid,
-        'new_ancestor_ids': newly_embedded,
-        'removed_ancestor_ids': removed_embedded,
-        'cache_changed': cache_changed,
-        'only_cache_timestamp': bool(only_timestamp),
-        'cleared_error_ids': cleared,
-        'unverified_error_removed_ids': unverified_error_removals,
-        'other_context_changed': unrelated_context_changed or embedded_changed,
-    }
-
-
-def print_descendant_repair_report(affected: int, written: int, failed: int,
-                                   details: list[dict], *, quote_checked: int = 0,
-                                   quote_added: int = 0, quote_failed: int = 0) -> None:
-    added = sum(len(item.get('new_ancestor_ids', [])) for item in details)
-    cleared = sum(item.get('cleared_error_records', len(item.get('cleared_error_ids', [])))
-                  for item in details)
-    print(f'本地旧推文修复：检查下级回复 {affected} 条，补充缺失上级 {added} 条；'
-          f'检查引用 {quote_checked} 份 JSON，补充缺失引用 {quote_added} 条；'
-          f'清理过期记录 {cleared} 条，失败 {failed + quote_failed} 条。')
-
-
-
-def auto_repair_existing_descendants(core, json_dir: Path, existing: dict[str, Path],
-                                     newly_written: list, graph_posts: dict[str, dict],
-                                     *, touched_paths: set[Path] | None = None,
-                                     change_details: list[dict] | None = None) -> tuple[int, int, int]:
-    """Run automatically after stage 1, before HTML generation, using ONLY local JSON.
-
-    Each source is searched locally, then only newly verified reply ancestors
-    and demonstrably resolved failure records can be written. Cache refreshes
-    alone are discarded. Primary data and existing cache posts are preserved.
-    When supplied, touched_paths records only files successfully updated.
-    """
-    imported_ids: set[str] = set()
-    imported_paths: set[Path] = set()
-    complete_existing = dict(existing)
-    for record in newly_written:
-        path = record.json_path
-        payload = core.load_snapshot_json(path)
-        identity = _primary_reply_identity(core, payload, path) if isinstance(payload, dict) else None
-        if identity:
-            imported_ids.add(identity[0])
-            imported_paths.add(path)
-            complete_existing[identity[0]] = path
-    if not imported_ids:
-        return 0, 0, 0
-
-    affected = find_affected_existing_descendants(core, json_dir, imported_ids, imported_paths)
-    if not affected:
-        return 0, 0, 0
-
-    # WTD also caches *in-memory* indexes; invalidate any built before stage 1.
-    for attr in ('LOCAL_TWEET_INDEX_CACHE', 'LOCAL_CONVERSATION_INDEX_CACHE',
-                 '_WTD_EMBEDDED_REPLY_FALLBACK_V3_INDEX'):
-        cache = getattr(core, attr, None)
-        if isinstance(cache, dict):
-            cache.pop(str(json_dir.resolve()), None)
-    resolver = LocalContextResolver(core, json_dir, complete_existing)
-    repaired = 0
-    failures = 0
-    for path, tid, url in affected:
-        try:
-            original = core.load_snapshot_json(path)
-            if not isinstance(original, dict):
-                failures += 1
-                continue
-            identity = _primary_reply_identity(core, original, path)
-            if not identity or identity[0] != tid or not identity[1]:
-                failures += 1
-                continue
-            enriched = deepcopy(original)
-            primary = obj(enriched.get('data'))
-            is_v2 = valid_id(primary.get('id')) == tid and valid_id(primary.get('author_id'))
-            if is_v2:
-                # Importer's existing validated direct-parent -> root enrichment.
-                enrich_reply_context(enriched, graph_posts, resolver, core)
-                # Verified includes plus new primary JSON supersede cached 404s.
-                _clear_resolved_cached_errors(
-                    enriched, _verified_v2_ancestor_ids(enriched) & imported_ids)
-            else:
-                # WTD Wayback/legacy snapshots: use its own repair mechanism,
-                # explicitly forcing cache bypass and forbidding all network fallback.
-                changed = []
-                core.extract_tweet_content(
-                    enriched, url,
-                    x_bearer_token='',
-                    x_api_reply_chain_depth=8,
-                    x_api_enrichment_changed=changed,
-                    x_api_use_json_cache=False,
-                    x_api_retry_cached_errors=True,
-                    reply_chain_lookup_context=core.ReplyChainLookupContext(
-                        json_dir=json_dir, snapshot_timestamp=identity[2],
-                        use_local_json=True, use_wayback=False,
-                        allow_conversation_wayback=False),
-                    allow_reply_chain_media_lookup=False,
-                )
-                _strip_nested_cache_from_new_chain_posts(original, enriched)
-            # Discard cache refreshes and preserve every pre-existing cache post.
-            enriched, recovered_ids, cleared_ids = _verified_reply_update(
-                core, original, enriched, url)
-            if enriched is original or original == enriched:
-                continue
-            # Preserve the whole original primary object, regardless of source.
-            if original.get('data') != enriched.get('data'):
-                raise ImportErrorSafe(f'推文 {tid} 主体发生变化，拒绝写回')
-            # If a file was independently modified during repair, never overwrite it.
-            if core.load_snapshot_json(path) != original:
-                raise ImportErrorSafe(f'推文 {tid} 文件在修复时发生变化，已跳过')
-            # Diagnostics are read-only and must never change repair decisions.
-            detail = None
-            if change_details is not None:
-                try:
-                    detail = {'tweet_id': tid, 'new_ancestor_ids': recovered_ids,
-                              'cleared_error_ids': cleared_ids,
-                              'cleared_error_records': len(
-                                  _descendant_cached_errors(original) -
-                                  _descendant_cached_errors(enriched))}
-                except Exception as summary_exc:
-                    raise ImportErrorSafe('旧回复补全结果校验失败，已拒绝写回') from summary_exc
-            _write_enriched_existing_json(core, path, original, enriched, tid)
-            repaired += 1
-            if change_details is not None:
-                change_details.append(detail)
-            if touched_paths is not None:
-                touched_paths.add(path)
-        except Exception as exc:
-            failures += 1
-            print(f'警告：本地已有回复 {tid} 的上级内容修复失败：{type(exc).__name__}: {exc}')
-    return len(affected), repaired, failures
-
-
-
-
-def auto_repair_existing_quotes(core, json_dir: Path, existing: dict[str, Path],
-                               newly_written: list, graph_posts: dict[str, dict],
-                               *, touched_paths: set[Path] | None = None) -> tuple[int, int, int, int]:
-    """⑥ Use ONLY freshly imported posts to repair pre-existing referencing JSON.
-
-    Scan local files to discover affected older hosts; don't fetch other local
-    posts as sources and never run a whole-archive general-purpose quote repair.
-    """
-    imported: dict[str, tuple] = {}
-    imported_paths = {Path(rec.json_path).resolve() for rec in newly_written}
-    for rec in newly_written:
-        original = core.load_snapshot_json(rec.json_path)
-        identity = (_primary_reply_identity(core, original, rec.json_path)
-                    if isinstance(original, dict) else None)
-        if not identity:
-            continue
-        tid = identity[0]
-        item = core._wtdq_source_components(core, original, tid)
-        if item:
-            imported[tid] = item
-    if not imported:
-        return 0, 0, 0, 0
-    checked = recovered = updated = failed = 0
-    for path in sorted(json_dir.glob('*.json')):
-        if path.resolve() in imported_paths:
-            continue
-        payload = core.load_snapshot_json(path)
-        identity = (_primary_reply_identity(core, payload, path)
-                    if isinstance(payload, dict) else None)
-        if not identity:
-            continue
-        host_id, _, _, url = identity
-        nodes = [core.find_primary_tweet_node(payload, url)]
-        nodes += sequence(obj(payload.get('includes')).get('tweets'))
-        edges = set()
-        for node in nodes:
-            if not isinstance(node, dict):
-                continue
-            tid = valid_id(core._extract_metadata_from_node(node).get('tweet_id'))
-            if not tid:
-                continue
-            supported = set(core._get_referenced_tweet_ids(node, 'quoted'))
-            edges.update(qid for qid in core._wtdq_quote_ids(core, node)
-                         if qid in imported and qid in supported and qid != tid)
-        if not edges:
-            continue
-        checked += 1
-        # A single file is atomic: one collision rejects all changes in it.
-        try:
-            before = path.read_bytes()
-            current = json.loads(before.decode('utf-8-sig'))
-            if current != payload:
-                raise ImportErrorSafe('检查期间 JSON 已发生变化，拒绝覆盖')
-            working = deepcopy(payload)
-            added = 0
-            for qid in sorted(edges, key=int):
-                if core._wtdq_embedded(core, working, qid):
+    main = core.find_primary_tweet_node(payload, url)
+    if not isinstance(main, dict):
+        return
+    by_id: dict[str, dict] = {}
+    for raw in sequence(obj(payload.get('includes')).get('tweets')):
+        node = obj(raw)
+        tid = valid_id(core._extract_metadata_from_node(node).get('tweet_id'))
+        if tid:
+            by_id[tid] = node
+    chain: list[dict] = []
+    seen = set()
+    current = main
+    for _ in range(32):
+        meta = core._extract_metadata_from_node(current)
+        refs = core._get_referenced_tweet_ids(current, 'replied_to')
+        pid = valid_id(meta.get('in_reply_to_status_id')) or (valid_id(refs[0]) if refs else '')
+        if not pid or pid in seen:
+            break
+        seen.add(pid)
+        parent = by_id.get(pid)
+        if parent is None:
+            components = source_components.get(pid)
+            if components is None:
+                break
+            candidate, _, _ = components
+            parent = deepcopy(candidate)
+            if valid_id(core._extract_metadata_from_node(parent).get('tweet_id')) != pid:
+                break
+            pmeta = core._extract_metadata_from_node(parent)
+            expected_author = valid_id(meta.get('in_reply_to_user_id'))
+            actual_author = valid_id(pmeta.get('author_id'))
+            convo = valid_id(meta.get('conversation_id'))
+            parent_convo = valid_id(pmeta.get('conversation_id'))
+            if ((expected_author and actual_author != expected_author) or
+                    (convo and parent_convo and convo != parent_convo)):
+                break
+            core._wtdq_merge_context(core, payload, deepcopy(components), pid)
+            by_id[pid] = parent
+        else:
+            pmeta = core._extract_metadata_from_node(parent)
+            expected_author = valid_id(meta.get('in_reply_to_user_id'))
+            actual_author = valid_id(pmeta.get('author_id'))
+            convo = valid_id(meta.get('conversation_id'))
+            parent_convo = valid_id(pmeta.get('conversation_id'))
+            if ((expected_author and actual_author != expected_author) or
+                    (convo and parent_convo and convo != parent_convo)):
+                break
+        chain.append(parent)
+        current = parent
+    # WTD's offline reader can use a cached chain for ancestors above the
+    # direct parent. Store only supplied/verified content, not error/timestamps.
+    if len(chain) >= 2:
+        grandparent_id = valid_id(core._extract_metadata_from_node(chain[1]).get('tweet_id'))
+        if grandparent_id:
+            existing_chains = obj(obj(payload.get('_pale_fire')).get('x_api_reply_chains'))
+            previous = obj(existing_chains.get(grandparent_id))
+            previous_ids = {valid_id(obj(x).get('id')) for x in sequence(previous.get('posts'))}
+            candidate_items = []
+            for node in chain[1:]:
+                tid = valid_id(core._extract_metadata_from_node(node).get('tweet_id'))
+                if tid in previous_ids:
                     continue
-                if core.find_tweet_node_by_id(working, qid) is not None:
-                    continue  # incomplete preexisting quote: preserve, don't replace
-                core._wtdq_merge_context(core, working, deepcopy(imported[qid]), qid)
-                added += 1
-            if not added:
-                continue
-            if core.load_snapshot_json(path) != payload:
-                raise ImportErrorSafe('写回前 JSON 已发生变化，拒绝覆盖')
-            if working.get('data') != payload.get('data'):
-                raise ImportErrorSafe('主推文内容发生变化，拒绝覆盖')
-            _atomic_repair_json_without_backup(path, before, working)
-            recovered += added
-            updated += 1
-            if touched_paths is not None:
-                touched_paths.add(path)
-        except Exception as exc:
-            failed += 1
-            print(f'警告：本地旧推文 {host_id} 的引用补全失败：{type(exc).__name__}: {exc}', flush=True)
-    return checked, recovered, updated, failed
+                inc = obj(payload.get('includes'))
+                candidate_items.append((tid, {'data': deepcopy(node),
+                                              'includes': {'users': deepcopy(sequence(inc.get('users'))),
+                                                           'media': deepcopy(sequence(inc.get('media')))}},
+                                        'browser_response_context'))
+            if candidate_items and not previous:
+                core._store_x_api_reply_chain(payload, grandparent_id,
+                                              len(chain)-1, candidate_items)
+            elif candidate_items and previous:
+                # Existing cache posts are never replaced. The verified merge
+                # routine will only consider genuine missing ancestor posts.
+                updated_entry = deepcopy(previous)
+                posts = updated_entry.setdefault('posts', [])
+                for tid, post, source in candidate_items:
+                    posts.append({'id': tid, 'source': source, 'payload': post})
+                payload.setdefault('_pale_fire', {}).setdefault('x_api_reply_chains', {})[grandparent_id] = updated_entry
+
+
+class _NoLocalQuoteResolver:
+    blocked_ids: set[str] = set()
+    def get(self, tid: str):
+        return None
 
 
 def collect_existing(core, asset_dir: Path, json_dir: Path, target: str):
@@ -1834,10 +1654,8 @@ def collect_existing(core, asset_dir: Path, json_dir: Path, target: str):
 # The source of historical names and profile data is the user's own local WTD
 # primary snapshots.  Browser Responses may describe an old tweet with today's
 # screen name, avatar and profile; those values must not silently overwrite history.
-HISTORICAL_PROFILE_FIELDS = (
-    'username', 'name', 'profile_image_url', 'description', 'location', 'url',
-    'created_at', 'protected', 'verified', 'entities', 'public_metrics',
-)
+# Restore the chosen historical user object AS A WHOLE; never merge fields
+# from different dates or retain Response-only fields absent in that object.
 
 
 def _local_primary_author(core, payload: dict, tweet_node: dict) -> tuple[str, dict]:
@@ -1975,13 +1793,20 @@ def restore_target_profiles(payload: dict, target_id: str,
                 for user in sequence(inc.get('users')):
                     if not isinstance(user, dict) or valid_id(user.get('id')) != target_id:
                         continue
-                    for field in HISTORICAL_PROFILE_FIELDS:
-                        if field in old and old[field] is not None:
-                            # Preserve values from the selected local profile, including blanks.
-                            if user.get(field) != old[field]:
-                                user[field] = deepcopy(old[field])
-                                changed += 1
-                    user['id'] = target_id
+                    # Replace the ENTIRE profile from one historical sample.
+                    # Removing Response-only keys is essential: field-by-field
+                    # updates would silently mix profile data from two dates.
+                    replacement = deepcopy(old)
+                    replacement['id'] = target_id  # keep the verified numeric identity
+                    before = deepcopy(user)
+                    if before != replacement:
+                        changed += sum(
+                            (key not in before or key not in replacement or
+                             before[key] != replacement[key])
+                            for key in before.keys() | replacement.keys()
+                        )
+                        user.clear()
+                        user.update(replacement)
         for child in node.values():
             if isinstance(child, (dict, list)):
                 visit(child, published)
@@ -2441,7 +2266,8 @@ def _atomic_repair_json_without_backup(path: Path, before: bytes, data: dict) ->
 
 
 def _repair_quotes_online(core, chosen: list, json_dir: Path, depth: int,
-                          auths, access_index) -> Counter:
+                          auths, access_index,
+                          *, excluded_ids: set[str] | None = None) -> Counter:
     """⑦ On newly imported JSON ONLY, try Wayback, then optional X API.
 
     WTD's stock quote CLI always searches local files first. Use its validated
@@ -2478,6 +2304,9 @@ def _repair_quotes_online(core, chosen: list, json_dir: Path, depth: int,
                 visited.add(nid)
                 supported = set(core._get_referenced_tweet_ids(node, 'quoted'))
                 for qid in core._wtdq_quote_ids(core, node):
+                    if excluded_ids and qid in excluded_ids:
+                        current_counts['excluded'] += 1
+                        continue
                     if qid not in supported:
                         current_counts['unsupported_edge'] += 1
                         continue
@@ -2891,7 +2720,8 @@ def _verified_reply_update(core, old: dict, proposed: dict, url: str) -> tuple[d
     return result, gained, cleared
 
 def _safe_reply_repair_one(core, record, auths, access_index, depth: int, json_dir: Path,
-                           *, detail: dict | None = None) -> tuple[bool, bool]:
+                           *, detail: dict | None = None,
+                           excluded_ids: set[str] | None = None) -> tuple[bool, bool]:
     """⑧ WTD online reply engine on an in-memory copy, without local lookups.
 
     Commit only validated newly recovered context; cache-only changes discarded.
@@ -2909,6 +2739,11 @@ def _safe_reply_repair_one(core, record, auths, access_index, depth: int, json_d
     if not (expected and isinstance(primary, dict) and
             valid_id(core._extract_metadata_from_node(primary).get('tweet_id')) == expected):
         raise ImportErrorSafe('JSON 主推文 ID 无法验证')
+    if excluded_ids:
+        nodes = [primary] + [obj(n) for n in sequence(obj(original.get('includes')).get('tweets'))]
+        if any(set(core._get_referenced_tweet_ids(node, 'replied_to')) & excluded_ids
+               for node in nodes if node):
+            return False, False
     after = deepcopy(original)
     candidate = bool(core.snapshot_has_reply_chain_seed(after, record.original_url, depth))
     change_flags: list[bool] = []
@@ -2951,6 +2786,10 @@ def _safe_reply_repair_one(core, record, auths, access_index, depth: int, json_d
     # stale failure. Keep existing embedded data/cache intact otherwise.
     after, added, cleared = _verified_reply_update(
         core, original, after, record.original_url)
+    if excluded_ids and set(added) & excluded_ids:
+        # Online recovery can discover deeper ancestors not present in the
+        # starting JSON; never write an explicitly excluded ID.
+        return bool(candidate), False
     if after is original or after == original:
         return bool(candidate), False
     _atomic_repair_json_without_backup(path, before, after)
@@ -2967,7 +2806,8 @@ def _safe_reply_repair_one(core, record, auths, access_index, depth: int, json_d
 
 def run_post_import_repairs(core, target: str, asset_dir: Path, json_dir: Path,
                             imported_records: list, *, quote_depth: int,
-                            reply_depth: int, use_x_api: bool = False) -> tuple[int, int]:
+                            reply_depth: int, use_x_api: bool = False,
+                            excluded_ids: set[str] | None = None) -> tuple[int, int]:
     """⑦⑧ Only newly imported snapshots; online Wayback and optional X API."""
     imported_paths = {Path(rec.json_path).resolve() for rec in imported_records}
     all_records = [r for r in core.load_snapshot_records(asset_dir, json_dir, target)
@@ -2999,9 +2839,11 @@ def run_post_import_repairs(core, target: str, asset_dir: Path, json_dir: Path,
     access = (core.load_x_api_access_index(asset_dir)
               if auths and callable(getattr(core, 'load_x_api_access_index', None)) else None)
     previous_access = deepcopy(access)
-    quote = _repair_quotes_online(core, chosen, json_dir, quote_depth, auths, access)
+    quote = _repair_quotes_online(core, chosen, json_dir, quote_depth, auths, access,
+                                  excluded_ids=excluded_ids)
     quote_missing = quote['missing'] + quote['incomplete_existing']
-    quote_skipped = quote['errors'] + quote['unsupported_edge'] + quote['invalid']
+    quote_skipped = (quote['errors'] + quote['unsupported_edge'] +
+                     quote['invalid'] + quote['excluded'])
     line = f'引用补全：Wayback 恢复 {quote["recovered_wayback"]} 条，'
     if auths:
         line += f'X API 恢复 {quote["recovered_x_api"]} 条，'
@@ -3015,7 +2857,9 @@ def run_post_import_repairs(core, target: str, asset_dir: Path, json_dir: Path,
     for record in chosen:
         try:
             change: dict = {}
-            _, wrote = _safe_reply_repair_one(core, record, auths, access, reply_depth, json_dir, detail=change)
+            _, wrote = _safe_reply_repair_one(core, record, auths, access, reply_depth,
+                                                json_dir, detail=change,
+                                                excluded_ids=excluded_ids)
             updated += bool(wrote)
             if wrote:
                 details.append(change)
@@ -3230,6 +3074,168 @@ def manual_media_import(argv: list[str]) -> int:
         return 2
 
 
+
+def prepare_stage6_existing_updates(core, json_dir: Path, existing: dict[str, Path],
+                                    candidates: list, graph_posts: dict[str, dict],
+                                    excluded_ids: set[str]) -> tuple[dict, dict]:
+    """⑥ One local-only repair pass for all current-Response reply/quote sources.
+
+    Discover affected existing primary snapshots once, and prepare AT MOST ONE
+    validated update per old JSON. The earlier imported-snapshot and context-only
+    passes overlapped; all sources now come from the same supplied Response.
+    A new snapshot does not need to be written (or independently eligible) to
+    serve as context. No network, manifest changes, or old-primary overwrites.
+    """
+    pending: dict[Path, tuple[bytes, dict]] = {}
+    report = {'checked': 0, 'affected': 0, 'reply_checked': 0,
+              'quote_checked': 0, 'reply_added': 0, 'quote_added': 0,
+              'cleared': 0, 'updated': 0, 'failed': 0,
+              'per_file': {}}
+    source_components: dict[str, tuple] = {}
+    for tid, source in graph_posts.items():
+        if (tid in excluded_ids or not valid_id(tid)
+                or tweet_id(source) != tid or author_integrity_issue(source)):
+            continue
+        component = _graph_quote_components(core, graph_posts, tid)
+        if component is not None:
+            source_components[tid] = component
+    if not source_components or not json_dir.is_dir():
+        return pending, report
+    source_ids = set(source_components)
+
+    # Build an evidence-based reply graph from old primary / embedded records.
+    # Reachability handles A->C->B even when C only exists in a separate old
+    # JSON, and never treats a quote or conversation ID as a reply edge.
+    records: list[tuple[Path, str, str, set[str]]] = []
+    parent_claims: dict[str, set[str]] = defaultdict(set)
+    for path in sorted(json_dir.glob('*.json')):
+        if path.is_symlink() or path.resolve().parent != json_dir.resolve():
+            continue
+        payload = core.load_snapshot_json(path)
+        if not isinstance(payload, dict):
+            continue
+        identity = _primary_reply_identity(core, payload, path)
+        if not identity:
+            continue
+        host_id, parent_id, _timestamp, url = identity
+        primary = core.find_primary_tweet_node(payload, url)
+        if not isinstance(primary, dict):
+            continue
+        if parent_id and parent_id != host_id:
+            parent_claims[host_id].add(parent_id)
+        for child_id, ancestor_id in _embedded_reply_parent_ids(core, payload):
+            if child_id != ancestor_id:
+                parent_claims[child_id].add(ancestor_id)
+        quote_edges: set[str] = set()
+        for node in [primary] + sequence(obj(payload.get('includes')).get('tweets')):
+            if not isinstance(node, dict):
+                continue
+            # Match real quoted references, not text mentions or quote URLs.
+            supported = set(core._get_referenced_tweet_ids(node, 'quoted'))
+            if supported:
+                quote_edges.update((supported & set(core._wtdq_quote_ids(core, node)))
+                                   & source_ids)
+        records.append((path, host_id, url, quote_edges))
+
+    children: dict[str, set[str]] = defaultdict(set)
+    for child, parents in parent_claims.items():
+        if len(parents) == 1:
+            children[next(iter(parents))].add(child)
+    queue = deque(sorted(source_ids, key=int))
+    traversed = set(source_ids)
+    reply_affected_ids: set[str] = set()
+    while queue:
+        ancestor = queue.popleft()
+        for child in sorted(children.get(ancestor, ()), key=int):
+            reply_affected_ids.add(child)
+            if child not in traversed:
+                traversed.add(child)
+                queue.append(child)
+
+    resolver = LocalContextResolver(core, json_dir, existing, blocked_ids=excluded_ids)
+    quote_resolver = _NoLocalQuoteResolver()
+    quote_resolver.blocked_ids = set(excluded_ids)
+    for path, host_id, url, quote_edges in records:
+        reply_hit = host_id in reply_affected_ids
+        quote_hit = bool(quote_edges)
+        if not reply_hit and not quote_hit:
+            continue
+        report['checked'] += 1
+        report['affected'] += 1
+        report['reply_checked'] += int(reply_hit)
+        report['quote_checked'] += int(quote_hit)
+        try:
+            original, before_bytes = _read_pending_or_local(core, path, pending)
+            working = deepcopy(original)
+            added_reply_ids: set[str] = set()
+            cleared_error_ids: set[str] = set()
+            if reply_hit:
+                primary = core.find_primary_tweet_node(working, url)
+                is_v2 = (isinstance(primary, dict)
+                         and valid_id(obj(working.get('data')).get('id')) == host_id
+                         and valid_id(obj(working.get('data')).get('author_id')))
+                proposed = deepcopy(working)
+                if is_v2:
+                    enrich_reply_context(proposed, graph_posts, resolver, core)
+                else:
+                    # Old API-v1 / Twitter HTML JSON: graft supplied exact-ID
+                    # parents and preserve WTD's existing local-only recovery.
+                    _append_verified_reply_sources(core, proposed, url, source_components)
+                    changed = []
+                    core.extract_tweet_content(
+                        proposed, url, x_bearer_token='', x_api_reply_chain_depth=8,
+                        x_api_enrichment_changed=changed, x_api_use_json_cache=False,
+                        x_api_retry_cached_errors=True,
+                        reply_chain_lookup_context=core.ReplyChainLookupContext(
+                            json_dir=json_dir, use_local_json=True,
+                            use_wayback=False, allow_conversation_wayback=False),
+                        allow_reply_chain_media_lookup=False)
+                    _strip_nested_cache_from_new_chain_posts(working, proposed)
+                merged, gained, cleared = _verified_reply_update(
+                    core, working, proposed, url)
+                # A local-only addition unrelated to THIS Response is not a
+                # reason to edit the archive in this import.
+                if (set(gained) | set(cleared)) & source_ids:
+                    if set(gained) & excluded_ids:
+                        raise ImportErrorSafe('待嵌入上级含已排除 ID，已拒绝写回')
+                    working = merged
+                    added_reply_ids.update(gained)
+                    cleared_error_ids.update(cleared)
+
+            added_quote_ids: set[str] = set()
+            if quote_hit:
+                proposed = deepcopy(working)
+                quote_sources: dict[str, set[str]] = {}
+                enrich_quote_context(proposed, graph_posts, quote_resolver, core,
+                                     source_report=quote_sources)
+                added_quote_ids = set(quote_sources.get('response', set())) & source_ids
+                if added_quote_ids:
+                    working = proposed
+
+            if working == original:
+                continue
+            if working.get('data') != original.get('data'):
+                raise ImportErrorSafe('旧 JSON 主推文发生变化，拒绝写回')
+            _queue_existing_change(core, path, before_bytes, original,
+                                   working, pending)
+            report['reply_added'] += len(added_reply_ids)
+            report['quote_added'] += len(added_quote_ids)
+            report['cleared'] += len(_descendant_cached_errors(original)
+                                     - _descendant_cached_errors(working))
+            report['updated'] += 1
+            report['per_file'][path] = {
+                'reply_added': len(added_reply_ids),
+                'quote_added': len(added_quote_ids),
+                'cleared': len(_descendant_cached_errors(original)
+                               - _descendant_cached_errors(working)),
+            }
+        except Exception as exc:
+            report['failed'] += 1
+            print(f'警告：旧 JSON {host_id} 上下文修复失败：'
+                  f'{type(exc).__name__}: {exc}', flush=True)
+    return pending, report
+
+
 def main(argv=None) -> int:
     raw_args = list(argv) if argv is not None else sys.argv[1:]
     # `scan USER response.txt` is a readable command; `--scan` is an alias.
@@ -3251,7 +3257,7 @@ def main(argv=None) -> int:
     parser.add_argument('--restore-historical-profile', action='store_true',
                         help='Opt in to replacing ONLY the target account profile with local historical JSON data; default preserves Response profiles')
     parser.add_argument('--no-auto-repair-existing', action='store_true',
-                        help='Disable automatic local-only repair of existing descendant replies after importing new parents')
+                        help='Disable stage ⑥ local repairs of existing reply/quote JSON from this Response')
     parser.add_argument('--no-post-repair', action='store_true',
                         help='Skip automatic quote/reply repairs before media/HTML rendering')
     parser.add_argument('--post-quote-depth', type=int, default=8, metavar='N',
@@ -3262,8 +3268,8 @@ def main(argv=None) -> int:
                         help='Opt in to X Developer API fallback for missing quotes AND reply parents')
     parser.add_argument('--workers', type=int, default=8, metavar='N', help='WTD media/render workers (default: 8)')
     parser.add_argument('--exclude-ids', nargs='+', action='append', metavar='TWEET_ID',
-                        help='Exclude listed tweet IDs from NEW independent snapshots; '
-                             'keep them available as reply/quote context. '
+                        help='Completely exclude these IDs from the current import, including '
+                             'embedded reply/quote content and online recovery. '
                              'Use after RESPONSE paths; can be repeated or comma-separated.')
     args = parser.parse_args(raw_args)
     args.scan = args.scan or scan_command
@@ -3300,8 +3306,13 @@ def main(argv=None) -> int:
             check_post_repair_support(core)
         output_path, asset_dir, media_dir, json_dir, asset_name = core.build_output_paths(target)
         manifest, existing, occupied = collect_existing(core, asset_dir, json_dir, target)
-        all_posts = {**quoted, **mains}
-        context_resolver = LocalContextResolver(core, json_dir, existing)
+        # Remove excluded IDs from both main timeline sources and nested quotes.
+        # Keep the original mains only for accurate exclusion diagnostics.
+        selected_mains = {tid: t for tid, t in mains.items() if tid not in excluded_ids}
+        all_posts = {tid: t for tid, t in {**quoted, **selected_mains}.items()
+                     if tid not in excluded_ids}
+        context_resolver = LocalContextResolver(core, json_dir, existing,
+                                                blocked_ids=excluded_ids)
         local_added_context = 0
         response_added_context = 0
         unresolved_context = 0
@@ -3327,37 +3338,59 @@ def main(argv=None) -> int:
             raise ImportErrorSafe('无法从本地历史 JSON 或响应确定目标账号的作者 ID；未导入。')
         # A user can rename the account; name differences are never identity
         # mismatches once its author ID has been verified.
-        target_posts = {tid: tweet for tid, tweet in mains.items()
+        target_posts = {tid: tweet for tid, tweet in selected_mains.items()
                         if user_id(tweet) == confirmed_author_id}
+        # A Response can contain target-authored REPLIES but omit the target's
+        # original ROOT. Even then, verify the root from existing local JSON so
+        # other direct replies to it can be independently archived correctly.
+        response_roots = {tid for tid, tweet in target_posts.items()
+                          if not valid_id(obj(tweet.get('legacy')).get('in_reply_to_status_id_str'))
+                          and valid_id(obj(tweet.get('legacy')).get('conversation_id_str')) == tid}
+        check_roots_from = {
+            tid: tweet for tid, tweet in selected_mains.items()
+            if valid_id(obj(tweet.get('legacy')).get('conversation_id_str')) not in response_roots
+        }
+        verified_local_roots, failed_local_roots = verify_local_roots(
+            core, check_roots_from, existing, target, confirmed_author_id)
+        # Independently captured Wayback posts can be valid context even
+        # without a target-authored tweet in this particular Response.
+        local_context_ids = find_local_context_source_ids(
+            core, json_dir, all_posts, existing)
         if not target_posts:
-            # Deleted/unavailable roots do not appear in TweetDetail responses.
-            # Verify an on-disk root against the same numeric account ID.
-            verified_local_roots, failed_local_roots = verify_local_roots(
-                core, mains, existing, target, confirmed_author_id)
+            # Keep missing-root diagnostics, but do NOT reject verified
+            # local reply/quote context or unrelated harmless input.
             failed_errors, blocked_replies = unverified_reply_errors(
-                mains, failed_local_roots, sources)
+                selected_mains, failed_local_roots, sources)
+            # A foreign tweet referenced by a VALID existing local primary
+            # does not require its own conversation root to be independently
+            # admitted: it is context only. Do not flag it as a blocked reply.
+            failed_errors = [entry for entry in failed_errors
+                             if string(entry.get('tweet')) not in local_context_ids]
+            blocked_replies = sum(bool(entry.get('tweet')) for entry in failed_errors)
             errors.extend(failed_errors)
-            if not verified_local_roots:
-                show_diagnostics(info, warnings, errors)
-                raise ImportErrorSafe(
-                    f'响应中没有目标账号（作者 ID {confirmed_author_id}）的推文，'
-                    f'也没有可验证的本地根推文；{blocked_replies} 条回复无法导入。')
         print(f'已验证目标账号作者 ID：{confirmed_author_id}')
         selected, roles, scope_stats = choose_conversation_posts(
-            mains, target, confirmed_author_id, verified_local_roots)
+            selected_mains, target, confirmed_author_id, verified_local_roots)
+        context_only_ids: set[str] = set()
+        context_only_reasons: dict[str, str] = {}
+        # An otherwise unrelated post referenced by an existing local JSON is
+        # valid context, NEVER an independent foreign snapshot.
+        matched_context_ids = local_context_ids & (set(mains) - set(selected))
+        context_only_ids.update(matched_context_ids)
+        context_only_reasons.update({tid: '本地已有回复/引用指向此推文'
+                                     for tid in matched_context_ids})
         stats.update(scope_stats)
         stats['unverified_roots'] = len(failed_local_roots)
         stats['unverified_replies'] = blocked_replies
-        # Exclusion is a per-primary-snapshot filter, never a mutation of the
-        # source response or its relationship/context objects.  Selection is
-        # done FIRST so excluded parents still anchor their descendants.
-        actual_exclusions = excluded_ids.intersection(selected)
-        unknown_exclusions = excluded_ids - set(mains)
-        out_of_scope_exclusions = excluded_ids.intersection(mains.keys()) - set(selected)
+        # Exclusions were removed from Response/context sources before
+        # selecting and validating snapshots; they cannot be re-embedded.
+        actual_exclusions = excluded_ids.intersection(mains)
+        unknown_exclusions = excluded_ids - set(mains) - set(quoted)
+        out_of_scope_exclusions = set()
         for tid in sorted(unknown_exclusions, key=int):
             warnings.append({'kind': 'excluded_unknown', 'reason': '排除 ID ' + tid + ' 不在本次响应中', 'sources': []})
-        for tid in sorted(out_of_scope_exclusions, key=int):
-            info.append(f'排除 ID {tid} 不属于本账号相关对话，本来就不会导入。')
+        # An ID is excluded regardless of whether it would have been selected.
+        # It must never be reused as an embedded source during this import.
         candidates = []
         historical_profile_fields_by_id: dict[str, int] = {}
         # Keep the exact IDs behind the four summary counters for diagnostics.
@@ -3367,6 +3400,8 @@ def main(argv=None) -> int:
         local_ancestor_cache: dict[str, tuple[bool, bool]] = {}
         local_ancestor_ids: set[str] = set()
         for tid, tweet in sorted(selected.items(), key=lambda item: int(item[0])):
+            if tid in context_only_ids:
+                continue
             # Descendants retain their own authors and IDs. A tweet with the
             # target screen_name but a conflicting account ID is never allowed.
             if (user_name(tweet).casefold() == target.casefold()
@@ -3392,7 +3427,7 @@ def main(argv=None) -> int:
                 errors.append({'kind': 'invalid', 'sources': sorted(sources.get(tid, [])), 'reason': '推文 ' + tid + ' 的回复关系有冲突，未导入'})
                 continue
             parents_captured, missing_parent = available_reply_ancestors(tweet, all_posts)
-            if missing_parent:
+            if missing_parent and missing_parent not in excluded_ids:
                 if missing_parent in verified_local_roots:
                     stats['local_root_context'] += 1
                     # Expected: the existing root is verified and remains unchanged.
@@ -3416,21 +3451,13 @@ def main(argv=None) -> int:
             if 'retweeted_status_result' in tweet or 'retweeted_status' in obj(tweet.get('legacy')):
                 stats['reposts_ignored'] += 1
                 continue
-            # An excluded post can still be embedded by build_payload() as an
-            # ancestor or quoted post in a different primary snapshot.  Never
-            # remove it from all_posts or prune its downstream descendants.
-            if tid in excluded_ids:
-                excluded_tweet_ids.add(tid)
-                stats['excluded_independent'] += 1
-                if tid in occupied:
-                    stats['excluded_already_existing'] += 1
-                continue
             if tid in occupied:
                 existing_tweet_ids.add(tid)
                 stats['existing'] += 1
                 continue
             try:
-                snapshot = build_payload(tweet, all_posts, core, archive_user=target)
+                snapshot = build_payload(tweet, all_posts, core, archive_user=target,
+                                         excluded_ids=excluded_ids)
                 embedded_before = {valid_id(obj(item).get('id'))
                                    for item in sequence(obj(snapshot.get('includes')).get('tweets'))
                                    if valid_id(obj(item).get('id'))}
@@ -3446,7 +3473,7 @@ def main(argv=None) -> int:
                                   for item in sequence(obj(snapshot.get('includes')).get('tweets'))
                                   if valid_id(obj(item).get('id'))}
                 added_missing_parent = embedded_after - embedded_before
-                if unresolved:
+                if unresolved and unresolved not in excluded_ids:
                     if not any(isinstance(w, dict) and w.get('kind') == 'ancestor_missing'
                                and w.get('tweet') == tid and w.get('missing') == unresolved
                                for w in warnings):
@@ -3488,15 +3515,35 @@ def main(argv=None) -> int:
                     historical_profile_fields_by_id[tid] = profile_fields_changed
                 local_added_context += len(added_missing_parent & newly_embedded_by_source.get('local', set()))
                 response_added_context += len(added_missing_parent & newly_embedded_by_source.get('response', set()))
-                unresolved_context += int(bool(unresolved))
+                unresolved_context += int(bool(unresolved and unresolved not in excluded_ids))
             except Exception as exc:
                 errors.append({'kind': 'conversion', 'sources': sorted(sources.get(tid, [])), 'reason': '推文 ' + tid + ' 转换失败（' + str(exc) + '），未导入'})
                 stats['conversion_errors'] += 1
+        # ⑥ follows ③: prepare all old-JSON context repairs before ④.
+        # Do this before deciding which foreign candidates need a standalone
+        # file: an old target reply may acquire its missing B/C ancestors now.
+        pending_old_updates: dict = {}
+        stage6_report: dict = {}
+        if not args.no_auto_repair_existing:
+            pending_old_updates, stage6_report = prepare_stage6_existing_updates(
+                core, json_dir, existing, candidates, all_posts, excluded_ids)
+        covered_ids, covered_reasons = classify_context_only_foreign_replies(
+            core, selected, confirmed_author_id, existing,
+            candidates, pending_old_updates)
+        context_only_ids.update(covered_ids)
+        context_only_reasons.update(covered_reasons)
+        if covered_ids:
+            candidates = [c for c in candidates if c[0] not in covered_ids]
         # Every discovered timeline tweet is counted exactly once: selected
         # for this archive, blocked by local-root verification, or unrelated.
         # In particular, a missing-root reply is NOT an "already existing" or
         # "duplicate" tweet and must not silently disappear from the summary.
-        outside_ids = set(mains).difference(selected)
+        excluded_tweet_ids = excluded_ids.intersection(mains)
+        excluded_nested_ids = (excluded_ids.intersection(quoted) - excluded_tweet_ids)
+        stats['excluded_independent'] = len(excluded_tweet_ids)
+        stats['excluded_already_existing'] = len(excluded_tweet_ids.intersection(occupied))
+        outside_ids = (set(mains).difference(selected)
+                       .difference(context_only_ids).difference(excluded_tweet_ids))
         failed_root_ids = {
             string(e.get('tweet')) for e in errors
             if isinstance(e, dict) and e.get('kind') == 'root_missing'
@@ -3516,27 +3563,29 @@ def main(argv=None) -> int:
                                + stats['author_id_mismatch']
                                + stats['invalid_reply_links'])
         print(f'准备新增：{len(candidates)} 条；本地已有：{stats["existing"]} 条；'
-              f'主动排除：{stats["excluded_independent"]} 条；'
+              f'仅作上下文：{len(context_only_ids)} 条；'
+              f'主动排除：{stats["excluded_independent"] + len(excluded_nested_ids)} 条；'
               f'校验失败：{verification_failed} 条；无关对话：{len(unrelated_ids)} 条')
         # Show exact tweet IDs only for nonzero categories. Root verification
         # failures are outside 'selected', unlike per-tweet validation failures.
         verification_failed_ids = failed_root_ids | rejected_tweet_ids
         show_tweet_category_details([
             ('本地已有', existing_tweet_ids),
-            ('主动排除', excluded_tweet_ids),
+            ('仅作上下文', context_only_ids),
+            ('主动排除', excluded_tweet_ids | excluded_nested_ids),
             ('校验失败', verification_failed_ids),
             ('无关对话', unrelated_ids),
         ], mains)
         # Only unusual cases get an extra line. Keep every discovered tweet
         # accounted for; do not disguise conversion errors as verification errors.
         other_skipped = (len(mains) - len(candidates) - stats['existing']
-                         - stats['excluded_independent'] - verification_failed
-                         - len(unrelated_ids))
+                         - len(context_only_ids) - stats['excluded_independent']
+                         - verification_failed - len(unrelated_ids))
         if other_skipped:
             print(f'其他未新增：{other_skipped} 条（如转换失败或文件名冲突，详见错误提示）。')
         if excluded_ids:
             print(f'筛选：指定排除 {len(excluded_ids)} 个 ID，'
-                  f'本次实际排除 {stats["excluded_independent"]} 条')
+                  f'本次实际排除 {stats["excluded_independent"] + len(excluded_nested_ids)} 条')
             if stats['excluded_already_existing']:
                 print(f'  其中 {stats["excluded_already_existing"]} 条已有本地文件，未删除。')
         show_diagnostics(info, warnings, errors,
@@ -3545,6 +3594,13 @@ def main(argv=None) -> int:
                          local_ancestor_count=len(local_ancestor_ids),
                          local_ancestor_replies=stats['local_ancestor_replies'])
         if args.scan:
+            if not args.no_auto_repair_existing:
+                print('旧 JSON 预览：预计更新 {0} 份；仅扫描，不写回。'.format(
+                    len(pending_old_updates)))
+                preview_failures = stage6_report.get('failed', 0)
+                if preview_failures:
+                    errors.append({'kind': 'scan_stage6', 'sources': [],
+                                   'reason': f'旧 JSON 预览检查失败 {preview_failures} 份'})
             if args.restore_historical_profile:
                 print_historical_profile_report(
                     [historical_profile_fields_by_id.get(candidate[0], 0)
@@ -3554,7 +3610,7 @@ def main(argv=None) -> int:
                 print(f'扫描结果：{blocked_replies} 条回复因根推文无法验证而未纳入。')
             return 3 if errors else 0
 
-        # When all eligible primary posts are excluded and no WTD snapshots
+        # When no eligible primary posts remain and no WTD snapshots
         # exist yet, there is nothing to import or render. Do not initialize
         # an empty archive that would subsequently fail HTML rendering.
         if not candidates and not any(json_dir.glob('*.json')):
@@ -3571,6 +3627,7 @@ def main(argv=None) -> int:
               f'从本地补全 {len(context_quote_local)} 条；'
               f'仍缺引用 {len(context_quote_missing)} 条。')
 
+        # ④: persist new independent JSON and verified prepared old changes.
         # Stage 1: save *only* new JSON files. Existing valid JSON is never
         # replaced; the existing manifest is merged atomically without .bak files.
         json_dir.mkdir(parents=True, exist_ok=True)
@@ -3597,8 +3654,13 @@ def main(argv=None) -> int:
                 written_historical_profile_fields.append(historical_profile_fields_by_id.get(tid, 0))
 
         manifest_changed: dict = {}
-        total = update_manifest(core, manifest, asset_dir, json_dir, target, written,
-                                change_report=manifest_changed)
+        # A context-only import MUST NOT touch snapshots.json. This applies
+        # even when the old manifest predates a manually archived local file.
+        if written:
+            total = update_manifest(core, manifest, asset_dir, json_dir, target, written,
+                                    change_report=manifest_changed)
+        else:
+            total = len(sequence(manifest.get('snapshots')))
         manifest_note = ('snapshots.json已更新。' if manifest_changed.get('updated')
                          else 'snapshots.json无需更新。')
         print(f'JSON 导入：新增 {len(written)} 条，原有 {stats["existing"]} 条；'
@@ -3608,21 +3670,38 @@ def main(argv=None) -> int:
         if args.no_auto_repair_existing:
             print('本地旧推文修复：已跳过（--no-auto-repair-existing）。')
         else:
-            descendant_changes: list[dict] = []
-            affected_count, auto_repaired, auto_failed = (0, 0, 0)
-            quote_checked = quote_added = quote_updated = quote_failed = 0
-            if written:
-                affected_count, auto_repaired, auto_failed = auto_repair_existing_descendants(
-                    core, json_dir, existing, written, all_posts,
-                    change_details=descendant_changes)
-                quote_checked, quote_added, quote_updated, quote_failed = auto_repair_existing_quotes(
-                    core, json_dir, existing, written, all_posts)
-            print_descendant_repair_report(
-                affected_count, auto_repaired, auto_failed, descendant_changes,
-                quote_checked=quote_checked, quote_added=quote_added, quote_failed=quote_failed)
-            if auto_failed or quote_failed:
-                errors.append({'kind': 'auto_repair', 'sources': [],
-                               'reason': f'{auto_failed + quote_failed} 份已有 JSON 的本地补全失败；原文件已保护，请检查警告'})
+            # Never commit old-context changes if any required new snapshot
+            # failed to save. The old JSON is protected in that case.
+            all_new_saved = len(written) == len(candidates)
+            saved_old = 0
+            old_failed = 0
+            committed_old_paths: set[Path] = set()
+            if not all_new_saved and pending_old_updates:
+                print('警告：本次新增 JSON 未全部保存，已取消旧 JSON 的预备修复，避免部分写入。')
+                errors.append({'kind': 'stage6', 'sources': [],
+                               'reason': '新增 JSON 部分写入失败；已取消旧 JSON 修复'})
+            elif all_new_saved:
+                for path, (before, revised) in sorted(pending_old_updates.items()):
+                    try:
+                        _atomic_repair_json_without_backup(path, before, revised)
+                        saved_old += 1
+                        committed_old_paths.add(path)
+                    except Exception as exc:
+                        old_failed += 1
+                        print(f'警告：本地旧 JSON {path.name} 写回失败：{type(exc).__name__}: {exc}')
+            problems = stage6_report.get('failed', 0) + old_failed
+            actual = Counter()
+            for path in committed_old_paths:
+                actual.update(stage6_report.get('per_file', {}).get(path, {}))
+            print('旧 JSON 上下文修复：检查受影响 JSON {checked} 份；'
+                  '补全缺失上级 {reply_added} 条，补全缺失引用 {quote_added} 条；'
+                  '清理过期记录 {cleared} 条；实际更新 {saved} 份，失败 {failed} 份。'.format(
+                      checked=stage6_report.get('checked', 0),
+                      reply_added=actual['reply_added'], quote_added=actual['quote_added'],
+                      cleared=actual['cleared'], saved=saved_old, failed=problems))
+            if problems:
+                errors.append({'kind': 'stage6', 'sources': [],
+                               'reason': f'{problems} 份旧 JSON 修复或写回失败'})
         if args.json_only:
             print('归档流程完成：仅处理 JSON 和 snapshots.json；未处理媒体、HTML 和索引。')
             if errors:
@@ -3637,7 +3716,7 @@ def main(argv=None) -> int:
                 core, target, asset_dir, json_dir, written,
                 quote_depth=args.post_quote_depth,
                 reply_depth=args.post_reply_depth,
-                use_x_api=args.post_repair_use_x_api)
+                use_x_api=args.post_repair_use_x_api, excluded_ids=excluded_ids)
             if quote_failures or reply_failures:
                 errors.append({'kind': 'post_repair', 'sources': [],
                                'reason': f'自动引用/回复修复有 {quote_failures + reply_failures} 项失败，请查看日志'})
@@ -3677,7 +3756,7 @@ def main(argv=None) -> int:
             print(f'错误：WTD 媒体或网页处理未完成：{type(exc).__name__}: {exc}', file=sys.stderr)
             print('已写入的 JSON 和清单仍保留；可以重运行相同命令补做。', file=sys.stderr)
             return 2
-        print('归档流程完成：JSON、媒体、HTML 和索引已处理；已有 JSON 仅进行验证后的上级补全。')
+        print('归档流程完成：JSON、媒体、HTML 和索引已处理；旧 JSON 仅进行验证后的回复/引用补全。')
         if errors:
             print(f'部分成功：新增 {len(written)} 条；待检查问题 {len(errors)} 项；'
                   f'根推文验证失败跳过 {blocked_replies} 条。')
