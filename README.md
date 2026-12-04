@@ -52,9 +52,9 @@ python "browser_response_import.py" username "response.txt"
 开启时优先向前寻找本地最接近的历史推文恢复用户信息
 
 --no-auto-repair-existing  
-跳过修复已存在的下级回复的上级回复链  
+跳过⑥  
 --no-post-repair  
-跳过对引用推文和上级回复链的修复  
+跳过⑦⑧  
 --post-quote-depth 8  
 --post-reply-depth 8  
 自定义修复深度  
