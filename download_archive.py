@@ -8959,5 +8959,217 @@ def _twdate_wtd_entry(main_func):
     return main_func()
 # DATEFILTER-PATCH-END-WTD
 
+# WTD_PERSISTENT_TWEET_BLACKLIST_BEGIN
+# Per-account blacklist for CDX discovery and WTD download/manifest writing ONLY.
+# Deliberately does not modify load_snapshot_records(), HTML rendering, or diagnose.
+import re as _wtd_bl_re
+
+_WTD_BL_FILENAME = 'excluded_tweet_ids.txt'
+_WTD_BL_URL = _wtd_bl_re.compile(r'/(?:status|statuses)/(\d+)(?=$|[/?&#])', _wtd_bl_re.I)
+_WTD_BL_JSON_NAME = _wtd_bl_re.compile(r'^\d{14}_(\d+)\.json$', _wtd_bl_re.I)
+_WTD_BL_VALID_ID = _wtd_bl_re.compile(r'^\d{5,25}$')
+
+def excluded_tweet_ids_path(user):
+    return build_output_paths(user)[0].parent / _WTD_BL_FILENAME
+
+def load_excluded_tweet_ids(user):
+    """Only read the per-account blacklist; do not change local archive contents."""
+    path = excluded_tweet_ids_path(user)
+    if not path.is_file():
+        return set()
+    try:
+        lines = path.read_text(encoding='utf-8-sig').splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise RuntimeError(f'无法读取推文黑名单 {path}：{exc}') from exc
+    ids = set()
+    for line_no, line in enumerate(lines, 1):
+        value = line.partition('#')[0].strip()
+        if not value:
+            continue
+        if not _WTD_BL_VALID_ID.fullmatch(value):
+            raise RuntimeError(f'黑名单 {path} 第 {line_no} 行不是有效的推文 ID：{value!r}')
+        ids.add(value)
+    return ids
+
+def _wtd_bl_id_from_url(url):
+    m = _WTD_BL_URL.search(str(url))
+    return m.group(1) if m else ''
+
+def _wtd_bl_id_from_filename(filename):
+    m = _WTD_BL_JSON_NAME.fullmatch(str(filename))
+    return m.group(1) if m else ''
+
+def _wtd_bl_record_matches(record, excluded):
+    if not excluded:
+        return False
+    return (_wtd_bl_id_from_url(getattr(record, 'original_url', '')) in excluded
+            or _wtd_bl_id_from_filename(getattr(getattr(record, 'json_path', None), 'name', '')) in excluded)
+
+def _wtd_bl_filter_records(records, user, stage):
+    excluded = load_excluded_tweet_ids(user)
+    if not excluded:
+        return records
+    kept = [r for r in records if not _wtd_bl_record_matches(r, excluded)]
+    if len(kept) != len(records):
+        print(f'[tweet-blacklist] {stage}: 跳过 {len(records)-len(kept)} 条记录', flush=True)
+    return kept
+
+# CDX URL records: excluded IDs never reach the new snapshot download list.
+_wtd_bl_orig_fetch_snapshots = fetch_snapshots
+def fetch_snapshots(user):
+    rows = _wtd_bl_orig_fetch_snapshots(user)
+    excluded = load_excluded_tweet_ids(user)
+    if not excluded:
+        return rows
+    kept = [(timestamp, url) for timestamp, url in rows
+            if _wtd_bl_id_from_url(url) not in excluded]
+    if len(kept) != len(rows):
+        print(f'[tweet-blacklist] CDX 查询: 跳过 {len(rows)-len(kept)} 条快照', flush=True)
+    return kept
+
+# Only resolve_snapshot_records is used in the normal WTD snapshot-download path.
+# --html-from-json directly uses unmodified load_snapshot_records; it is never filtered.
+_wtd_bl_orig_resolve_snapshot_records = resolve_snapshot_records
+def resolve_snapshot_records(user, asset_dir, json_dir, resume=True, refresh=False):
+    records, origin = _wtd_bl_orig_resolve_snapshot_records(
+        user, asset_dir, json_dir, resume=resume, refresh=refresh)
+    return _wtd_bl_filter_records(records, user, '本次抓取/下载'), origin
+
+# Final guard against re-inserting an excluded ID into snapshots.json.
+# When incremental refresh is enabled, leave its old_payload untouched: the blacklist
+# does NOT silently clean existing manifest records; manually removed IDs stay removed.
+_wtd_bl_orig_write_snapshot_manifest = write_snapshot_manifest
+def write_snapshot_manifest(asset_dir, user, records):
+    kept = _wtd_bl_filter_records(records, user, '写入快照清单')
+    return _wtd_bl_orig_write_snapshot_manifest(asset_dir, user, kept)
+# WTD_PERSISTENT_TWEET_BLACKLIST_END
+
+# WTD_XAPI_BLACKLIST_V3_BEGIN
+# Only new X API retrieval / downloaded payloads / access-index writes are filtered.
+# No changes to local JSON loading, repair selection, HTML rendering or diagnose.
+_WTD_BL_XAPI_ACTIVE_USER = ''
+_WTD_BL_XAPI_ACTIVE_IDS = frozenset()
+
+_wtd_bl_xapi_original_parse_args = parse_args
+def parse_args():
+    global _WTD_BL_XAPI_ACTIVE_USER, _WTD_BL_XAPI_ACTIVE_IDS
+    args = _wtd_bl_xapi_original_parse_args()
+    _WTD_BL_XAPI_ACTIVE_USER = args.twitter_username.lstrip('@').strip()
+    # Fail fast if the blacklist is malformed/unreadable; never silently bypass it.
+    _WTD_BL_XAPI_ACTIVE_IDS = frozenset(load_excluded_tweet_ids(_WTD_BL_XAPI_ACTIVE_USER))
+    return args
+
+def _wtd_bl_xapi_ids(username=None):
+    if username:
+        if username.casefold() == _WTD_BL_XAPI_ACTIVE_USER.casefold():
+            return _WTD_BL_XAPI_ACTIVE_IDS
+        return load_excluded_tweet_ids(username)
+    return _WTD_BL_XAPI_ACTIVE_IDS
+
+def _wtd_bl_xapi_blocked(tweet_id, excluded=None):
+    return str(tweet_id).strip() in (_wtd_bl_xapi_ids() if excluded is None else excluded)
+
+def _wtd_bl_xapi_filter_pages(payloads, excluded, stage):
+    """Remove blacklisted new tweets, without mutating response objects or disk files.
+
+    Keep page metadata (pagination) and unrelated tweet/user/media information.
+    Includes.tweets is also filtered to avoid re-embedding a blocked post into
+    newly fetched API payloads. Does not touch already stored local JSON.
+    """
+    if not excluded or not payloads:
+        return payloads
+    output = []
+    removed = 0
+    for page in payloads:
+        if not isinstance(page, dict):
+            output.append(page)
+            continue
+        result = page
+        tweets = page.get('data')
+        if isinstance(tweets, dict):
+            if _wtd_bl_xapi_blocked(tweets.get('id'), excluded):
+                result = dict(page)
+                result['data'] = []
+                removed += 1
+        elif isinstance(tweets, list):
+            kept = [t for t in tweets if not (
+                isinstance(t, dict) and _wtd_bl_xapi_blocked(t.get('id'), excluded))]
+            removed += len(tweets) - len(kept)
+            if len(kept) != len(tweets):
+                result = dict(page)
+                result['data'] = kept
+        includes = page.get('includes')
+        if isinstance(includes, dict) and isinstance(includes.get('tweets'), list):
+            all_included = includes['tweets']
+            filtered_included = [t for t in all_included if not (
+                isinstance(t, dict) and _wtd_bl_xapi_blocked(t.get('id'), excluded))]
+            if len(filtered_included) != len(all_included):
+                if result is page:
+                    result = dict(page)
+                result['includes'] = dict(includes)
+                result['includes']['tweets'] = filtered_included
+        output.append(result)
+    if removed:
+        print(f'[tweet-blacklist] {stage}: 跳过 {removed} 条 X API 推文', flush=True)
+    return output
+
+# Timeline: guard both fetched pages and the actual JSON writer, preventing an
+# excluded ID from being written even if a different code path calls the writer.
+_wtd_bl_xapi_original_timeline_fetch = fetch_x_api_timeline_payloads_with_auths
+def fetch_x_api_timeline_payloads_with_auths(username, auth_value, **kwargs):
+    pages, error, source = _wtd_bl_xapi_original_timeline_fetch(username, auth_value, **kwargs)
+    return _wtd_bl_xapi_filter_pages(pages, _wtd_bl_xapi_ids(username), 'X API timeline'), error, source
+
+_wtd_bl_xapi_original_timeline_write = write_x_api_timeline_snapshot_records
+def write_x_api_timeline_snapshot_records(username, timeline_payloads, json_dir, **kwargs):
+    filtered = _wtd_bl_xapi_filter_pages(timeline_payloads, _wtd_bl_xapi_ids(username), 'X API timeline 写入')
+    return _wtd_bl_xapi_original_timeline_write(username, filtered, json_dir, **kwargs)
+
+# Conversations: guard search results and JSON writer; retain existing local
+# records and unchanged conversation pagination.
+_wtd_bl_xapi_original_conversation_fetch = fetch_x_api_conversation_payloads_with_auths
+def fetch_x_api_conversation_payloads_with_auths(conversation_id, auth_value, **kwargs):
+    pages, error, source = _wtd_bl_xapi_original_conversation_fetch(conversation_id, auth_value, **kwargs)
+    return _wtd_bl_xapi_filter_pages(pages, _wtd_bl_xapi_ids(), 'X API conversations'), error, source
+
+_wtd_bl_xapi_original_conversation_write = write_x_api_conversation_snapshot_records
+def write_x_api_conversation_snapshot_records(username, conversation_payloads, json_dir, **kwargs):
+    filtered = _wtd_bl_xapi_filter_pages(conversation_payloads, _wtd_bl_xapi_ids(username), 'X API conversations 写入')
+    return _wtd_bl_xapi_original_conversation_write(username, filtered, json_dir, **kwargs)
+
+# Targeted X API single-tweet lookups: do not request blacklisted tweet IDs.
+# Existing local JSON remains eligible for normal local-only processing.
+_wtd_bl_xapi_original_fetch_auths = fetch_x_api_tweet_payload_with_auths
+def fetch_x_api_tweet_payload_with_auths(auth_value, tweet_id, **kwargs):
+    if _wtd_bl_xapi_blocked(tweet_id):
+        return None, 'Skipped by tweet blacklist', ''
+    return _wtd_bl_xapi_original_fetch_auths(auth_value, tweet_id, **kwargs)
+
+_wtd_bl_xapi_original_fetch_auth = fetch_x_api_tweet_payload_with_auth
+def fetch_x_api_tweet_payload_with_auth(auth_value, tweet_id):
+    if _wtd_bl_xapi_blocked(tweet_id):
+        return None, 'Skipped by tweet blacklist', ''
+    return _wtd_bl_xapi_original_fetch_auth(auth_value, tweet_id)
+
+_wtd_bl_xapi_original_fetch_bearer = fetch_x_api_tweet_payload
+def fetch_x_api_tweet_payload(tweet_id, bearer_token):
+    if _wtd_bl_xapi_blocked(tweet_id):
+        return None, 'Skipped by tweet blacklist'
+    return _wtd_bl_xapi_original_fetch_bearer(tweet_id, bearer_token)
+
+_wtd_bl_xapi_original_fetch_oauth1 = fetch_x_api_tweet_payload_oauth1
+def fetch_x_api_tweet_payload_oauth1(tweet_id, credentials):
+    if _wtd_bl_xapi_blocked(tweet_id):
+        return None, 'Skipped by tweet blacklist'
+    return _wtd_bl_xapi_original_fetch_oauth1(tweet_id, credentials)
+
+# Do not enter newly encountered blacklisted tweet IDs in the X API access log.
+_wtd_bl_xapi_original_access_result = record_x_api_access_result
+def record_x_api_access_result(access_index, auth, tweet_id, *args, **kwargs):
+    if _wtd_bl_xapi_blocked(tweet_id):
+        return None
+    return _wtd_bl_xapi_original_access_result(access_index, auth, tweet_id, *args, **kwargs)
+# WTD_XAPI_BLACKLIST_V3_END
+
 if __name__ == "__main__":
     _twdate_wtd_entry(main)
