@@ -985,6 +985,98 @@ def build_payload(main: dict, all_posts: dict[str, dict], core=None, archive_use
             'media': list(media_by_key.values()),
         },
     }
+    # Retain clearly labeled provenance on archived files for manually
+    # reconstructed deleted replies, without changing their exact saved text.
+    # Ordinary captured Responses have no such marker and remain unchanged.
+    manual_marker = obj(main.get('_manual_reconstruction'))
+    if manual_marker:
+        if manual_marker.get('schema') not in (
+                'wtd_manual_deleted_reply_v1', 'wtd_manual_tweet_v2'):
+            raise ImportErrorSafe('未知手工恢复标记版本，拒绝导入')
+        if valid_id(manual_marker.get('tweet_id')) != main_id:
+            raise ImportErrorSafe('手工恢复标记中的推文 ID 与正文不一致')
+        expected_parent = valid_id(obj(main.get('legacy')).get('in_reply_to_status_id_str'))
+        if valid_id(manual_marker.get('parent_tweet_id')) != expected_parent:
+            raise ImportErrorSafe('手工恢复标记中的上级 ID 与回复关系不一致')
+        if manual_marker.get('synthetic_id') is True:
+            precision = manual_marker.get('timestamp_precision')
+            if precision not in ('minute', 'second'):
+                raise ImportErrorSafe('合成推文缺少准确的时间精度标记')
+            method = string(manual_marker.get('synthetic_id_method'))
+            if method.startswith('ceil(earliest observed Snowflake ID / 10^'):
+                # Decimal-zero IDs produced by Manual-tweet-maker(4).
+                # Validate the exact generation rule and reported time. Do not
+                # weaken the original low-22-bits-zero rule for older records.
+                match = re.fullmatch(
+                    r'ceil\(earliest observed Snowflake ID / 10\^(9|10)\) '
+                    r'\* 10\^\1; last \1 DECIMAL digits zero; original ID unknown', method)
+                if not match:
+                    raise ImportErrorSafe('无法识别的十进制合成 ID 生成规则')
+                zeros = int(match.group(1))
+                if zeros != (10 if precision == 'minute' else 9):
+                    raise ImportErrorSafe('合成 ID 的十进制零位数与时间精度不一致')
+                observed = string(manual_marker.get('observed_time_utc'))
+                if not observed.endswith('Z'):
+                    raise ImportErrorSafe('十进制合成 ID 缺少 UTC 原始记录时间')
+                try:
+                    from datetime import datetime as _datetime
+                    utc = _datetime.fromisoformat(observed.replace('Z', '+00:00'))
+                    if precision == 'minute':
+                        utc = utc.replace(second=0, microsecond=0)
+                    else:
+                        utc = utc.replace(microsecond=0)
+                    millis = round(utc.timestamp() * 1000)
+                    raw_id = (millis - 1288834974657) << 22
+                    step = 10 ** zeros
+                    expected_id = ((raw_id + step - 1) // step) * step
+                except (ValueError, OverflowError, TypeError) as exc:
+                    raise ImportErrorSafe('十进制合成 ID 的时间元数据无效') from exc
+                if raw_id < 0 or int(main_id) != expected_id:
+                    raise ImportErrorSafe('十进制合成 ID 与记录的发布时间不一致')
+            elif int(main_id) & ((1 << 22) - 1):
+                raise ImportErrorSafe('原有合成 Snowflake ID 的低22位不为0，拒绝导入')
+        if manual_marker.get('schema') == 'wtd_manual_tweet_v2':
+            mode = manual_marker.get('reconstruction_mode')
+            if mode not in ('independent', 'reply'):
+                raise ImportErrorSafe('手工推文模式必须为 independent 或 reply')
+            if (mode == 'independent' and expected_parent) or (mode == 'reply' and not expected_parent):
+                raise ImportErrorSafe('手工推文模式与真实回复关系不一致')
+        # The manual input may carry a complete, single-source API-v2 profile.
+        # Keep it WHOLE rather than converting only a handful of GraphQL fields.
+        manual_user = main.get('_manual_author_profile')
+        if manual_user is not None:
+            if (not isinstance(manual_user, dict)
+                    or valid_id(manual_user.get('id')) != user_id(main)
+                    or not string(manual_user.get('username')).strip()):
+                raise ImportErrorSafe('手工推文提供的作者资料与已验证作者 ID 不符')
+            author_id = user_id(main)
+            replaced = False
+            for index, existing_user in enumerate(payload['includes']['users']):
+                if valid_id(obj(existing_user).get('id')) == author_id:
+                    payload['includes']['users'][index] = deepcopy(manual_user)
+                    replaced = True
+                    break
+            if not replaced:
+                raise ImportErrorSafe('手工推文作者没有出现在转换后的用户清单中')
+        manual_extras = main.get('_manual_tweet_extra')
+        if manual_extras is not None:
+            if not isinstance(manual_extras, dict):
+                raise ImportErrorSafe('手工推文扩展字段不是 JSON 对象')
+            reserved = {'id', 'author_id', 'created_at', 'text', 'conversation_id',
+                        'referenced_tweets', 'public_metrics', 'attachments',
+                        '_manual_reconstruction', 'includes'}
+            if set(manual_extras) & reserved:
+                raise ImportErrorSafe('手工推文扩展字段试图修改核心身份或回复结构')
+            for key, val in manual_extras.items():
+                if key != 'view_count':
+                    payload['data'][key] = deepcopy(val)
+            if 'view_count' in main.get('_manual_tweet_extra', {}):
+                val = main['_manual_tweet_extra']['view_count']
+                if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+                    raise ImportErrorSafe('手工推文 view_count 必须为非负整数')
+                payload['data']['public_metrics']['impression_count'] = val
+        payload['_manual_reconstruction'] = deepcopy(manual_marker)
+        payload['data']['_manual_reconstruction'] = deepcopy(manual_marker)
     if core is not None:
         cache = core._get_x_api_json_cache(payload, create=True)
         cache.update({'source': 'browser_graphql_response', 'archive_user': archive_user or user_name(main),
