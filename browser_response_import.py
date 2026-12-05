@@ -2985,55 +2985,63 @@ def run_post_import_repairs(core, target: str, asset_dir: Path, json_dir: Path,
 
 
 
-def parse_media_import_txt(path: Path) -> list[tuple[int, str, str]]:
-    """Read ordered media= / url= records; fail closed on malformed input."""
+def parse_media_import_txt(path: Path) -> list[tuple[int, str, str, bool]]:
+    """TXT 条目：media= / url=，质量替换再追加 upgrade=true。"""
     try:
         content = path.read_text(encoding='utf-8-sig')
     except (OSError, UnicodeError) as exc:
         raise ImportErrorSafe(f'无法读取补录 TXT：{path}（{exc}）') from exc
-    entries: list[tuple[int, str, str]] = []
-    current_media: str | None = None
-    media_line = 0
+    entries: list[tuple[int, str, str, bool]] = []
+    block: dict[str, str] = {}
+    start_line = 0
+    def flush() -> None:
+        nonlocal block, start_line
+        if not block:
+            return
+        if not block.get('media') or not block.get('url'):
+            raise ImportErrorSafe(f'TXT 第 {start_line} 行的记录缺少 media= 或 url=。')
+        upgrade_raw = block.get('upgrade', 'false').lower()
+        if upgrade_raw not in ('true', 'false'):
+            raise ImportErrorSafe(f'TXT 第 {start_line} 行的 upgrade= 只能填写 true 或 false。')
+        entries.append((start_line, block['media'], block['url'], upgrade_raw == 'true'))
+        block = {}
+        start_line = 0
     for line_no, raw_line in enumerate(content.splitlines(), 1):
         line = raw_line.strip()
         if not line:
             continue
-        field, separator, value = line.partition('=')
-        if not separator or field not in ('media', 'url'):
-            raise ImportErrorSafe(f'TXT 第 {line_no} 行格式错误：只接受 media= 和 url=。')
+        field, sep, value = line.partition('=')
+        if not sep or field not in ('media', 'url', 'upgrade'):
+            raise ImportErrorSafe(f'TXT 第 {line_no} 行格式错误：只接受 media=、url=、upgrade=true。')
         value = value.strip()
-        if field == 'media':
-            if current_media is not None:
-                raise ImportErrorSafe(f'TXT 第 {line_no} 行遇到新的 media=，但第 {media_line} 行缺少 url=。')
-            if not value:
-                raise ImportErrorSafe(f'TXT 第 {line_no} 行 media= 为空；请填入 media 文件夹中的真实文件名。')
-            current_media = value
-            media_line = line_no
-        else:
-            if current_media is None:
-                raise ImportErrorSafe(f'TXT 第 {line_no} 行 url= 前面没有 media=。')
-            if not value:
-                raise ImportErrorSafe(f'TXT 第 {line_no} 行 url= 为空。')
-            entries.append((media_line, current_media, value))
-            current_media = None
-    if current_media is not None:
-        raise ImportErrorSafe(f'TXT 第 {media_line} 行 media= 缺少配对的 url=。')
+        if field == 'media' and block:
+            flush()
+        if not block:
+            start_line = line_no
+        if field in block:
+            raise ImportErrorSafe(f'TXT 第 {line_no} 行重复出现 {field}=。')
+        if not value:
+            raise ImportErrorSafe(f'TXT 第 {line_no} 行 {field}= 不能为空。')
+        block[field] = value
+    flush()
     if not entries:
         raise ImportErrorSafe('TXT 中没有 media= / url= 补录记录。')
     return entries
+
 
 
 def manual_media_import(argv: list[str]) -> int:
     """Batch-register local files into WTD's media index, then rebuild HTML once.
 
     Command: USER media_import FILE.txt
-    Only index/negative-index and generated HTML outputs may change; original
-    snapshot JSON and media files are never written by this operation.
+    Original tweet JSON remains unchanged. upgrade=true explicitly authorizes
+    an index replacement already selected by the browser extension. The importer
+    does not compare image quality: it only applies the TXT instructions.
     """
     from urllib.parse import urlsplit
 
     usage = ('用法：python "browser_response_import.py" USER media_import "补录列表.txt"'
-             '\nTXT 中每条记录依次填写：media=文件名\nurl=原始媒体URL')
+             '\nTXT 记录：media=文件名\nurl=原始媒体URL\n升级项再加 upgrade=true')
     if len(argv) != 3 or argv[1] != 'media_import':
         print('错误：参数不完整或顺序有误。\n' + usage, file=sys.stderr)
         return 1
@@ -3088,7 +3096,7 @@ def manual_media_import(argv: list[str]) -> int:
 
         # One pass through snapshots, irrespective of the batch size.  Only
         # media actually selected by WTD's offline renderer may be registered.
-        requested_urls = {url for _, _, url in entries}
+        requested_urls = {url for _, _, url, _ in entries}
         known_urls: dict[str, str] = {}
         context = core.ReplyChainLookupContext(
             use_local_json=False, use_wayback=False,
@@ -3123,10 +3131,13 @@ def manual_media_import(argv: list[str]) -> int:
         video_suffixes = {'.mp4', '.m4v', '.mov', '.webm'}
         media_root = media_dir.resolve()
         prefix = f'{asset_name}/media/'
-        accepted: dict[str, str] = {}
+        accepted: dict[str, tuple[str, bool]] = {}
+        upgrade_from: dict[str, str] = {}  # 原相对路径 -> 新相对路径；共用媒体统一替换。
+        old_paths_to_cleanup: set[str] = set()
         failed: list[str] = []
         duplicates = 0
-        for line_no, name, url in entries:
+        for line_no, name, url, upgrade in entries:
+            pending_upgrade = None
             label = f'第 {line_no} 行 {name}：'
             reason = ''
             if not name or name in {'.', '..'} or '/' in name or '\\' in name or ':' in name:
@@ -3166,18 +3177,37 @@ def manual_media_import(argv: list[str]) -> int:
                 previous = media_index.get(url)
                 if previous and previous != relative:
                     old_name = previous[len(prefix):] if previous.startswith(prefix) else ''
-                    if (old_name and '/' not in old_name and '\\' not in old_name
-                            and (media_dir / old_name).is_file()):
-                        reason = '原始 URL 已映射到另一个仍存在的媒体文件：' + previous
+                    old_is_safe = (bool(old_name) and '/' not in old_name and '\\' not in old_name
+                                   and Path(old_name).name == old_name)
+                    old_path = media_dir / old_name if old_is_safe else None
+                    if old_path is not None and old_path.is_file() and old_path.stat().st_size:
+                        if not upgrade:
+                            reason = '原始 URL 已映射到另一个仍存在的媒体文件：' + previous
+                        elif known_urls[url] != 'image':
+                            reason = 'upgrade=true 只允许替换已归档的静态图片。'
+                        elif previous in upgrade_from and upgrade_from[previous] != relative:
+                            reason = '同一个旧文件对应多个不同的升级目标，拒绝产生歧义。'
+                        else:
+                            # 浏览器扩展在落盘和写 TXT 前已经比较了新旧图片。
+                            # 导入器只执行 upgrade=true 指定的索引映射替换，不再复检图片质量。
+                            pending_upgrade = (previous, relative, old_name)
+                    elif upgrade:
+                        reason = '升级项原索引没有有效的本地图片；应按普通缺失补录，不加 upgrade=true。'
+                elif upgrade and not previous:
+                    reason = 'upgrade=true 只能升级已有映射；缺失媒体请使用普通补录。'
                 if url in accepted:
-                    if accepted[url] == relative:
+                    if accepted[url] == (relative, upgrade):
                         duplicates += 1
                         continue
-                    reason = 'TXT 中同一 URL 对应多个文件；保留先出现的有效条目，不覆盖。'
+                    reason = 'TXT 中同一 URL 对应多个不同记录；保留先出现的有效条目。'
             if reason:
                 failed.append(label + reason)
             else:
-                accepted[url] = relative
+                accepted[url] = (relative, upgrade)
+                if pending_upgrade:
+                    previous_rel, new_rel, old_name = pending_upgrade
+                    upgrade_from[previous_rel] = new_rel
+                    old_paths_to_cleanup.add(old_name)
 
         if not accepted:
             for detail in failed:
@@ -3186,16 +3216,26 @@ def manual_media_import(argv: list[str]) -> int:
 
         added = 0
         unchanged = 0
+        upgraded = 0
         cleaned = 0
-        for url, relative in accepted.items():
-            if media_index.get(url) != relative:
+        # 对同一旧文件的所有媒体 URL 执行同一替换，不只是 TXT 中那条 URL。
+        for url, (relative, is_upgrade) in accepted.items():
+            previous = media_index.get(url)
+            if previous == relative:
+                unchanged += 1
+            elif previous and is_upgrade:
+                pass  # 后面批量按旧文件反向索引一次更新。
+            else:
                 media_index[url] = relative
                 added += 1
-            else:
-                unchanged += 1
             if negative_payload and url in negative_payload['entries']:
                 del negative_payload['entries'][url]
                 cleaned += 1
+        for url, previous in list(media_index.items()):
+            replacement = upgrade_from.get(previous)
+            if replacement and previous != replacement:
+                media_index[url] = replacement
+                upgraded += 1
 
         def write_json_atomic(path: Path, payload: dict) -> None:
             fd, temp_name = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=path.parent)
@@ -3209,13 +3249,13 @@ def manual_media_import(argv: list[str]) -> int:
             finally:
                 Path(temp_name).unlink(missing_ok=True)
 
-        if added:
+        if added or upgraded:
             write_json_atomic(index_path, media_index)
         if cleaned:
             write_json_atomic(negative_path, negative_payload)
 
         print(f'媒体批量补录：TXT 共 {len(entries)} 项；有效 {len(accepted)}；'
-              f'新增映射 {added}；已有映射 {unchanged}；重复 {duplicates}；'
+              f'新增映射 {added}；质量升级映射 {upgraded}；已有映射 {unchanged}；重复 {duplicates}；'
               f'跳过 {len(failed)}；清理失败记录 {cleaned}。')
         for detail in failed:
             print('跳过：' + detail)
@@ -3238,7 +3278,26 @@ def manual_media_import(argv: list[str]) -> int:
         expected.append(output_path.with_name('index.html'))
         if any(not path.is_file() for path in expected):
             raise ImportErrorSafe('WTD 未生成全部 HTML/索引输出；媒体映射已保存，可重新运行此命令。')
-        print(f'WTD 处理完成：{len(available)} 条本地推文，{len(written_paths)} 个 HTML/索引输出。')
+        # 只有完成全部本地 HTML 重建，且索引与任何现有 HTML 均不引用旧文件时才清理。
+        removed_old = 0
+        if upgraded and old_paths_to_cleanup:
+            still_indexed = set(media_index.values())
+            for old_name in sorted(old_paths_to_cleanup):
+                old_rel = prefix + old_name
+                if old_rel in still_indexed:
+                    continue
+                if any(('/media/' + old_name) in h.read_text(encoding='utf-8', errors='replace')
+                       for h in output_path.parent.glob('*.html')):
+                    continue
+                old_path = media_dir / old_name
+                if old_path.is_file():
+                    try:
+                        old_path.unlink()
+                        removed_old += 1
+                    except OSError as exc:
+                        print(f'提示：旧图片未删除（索引已更新，安全保留）：{old_name}：{exc}')
+        print(f'WTD 处理完成：{len(available)} 条本地推文，{len(written_paths)} 个 HTML/索引输出；'
+              f'清理无引用的旧图 {removed_old} 个。')
         print('媒体批量补录完成。' if not failed else '媒体批量补录部分完成：跳过条目见上方。')
         return 0 if not failed else 2
     except (OSError, ImportErrorSafe) as exc:
@@ -3423,7 +3482,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description='Import captured X GraphQL Responses into complete WTD archives '
                     '(JSON, media, HTML, sorted views and index). Default: import.',
-        epilog=('批量补录已有媒体：python "browser_response_import.py" USER media_import "media_import.txt"'))
+        epilog=('媒体补录/质量替换：python "browser_response_import.py" USER media_import "media_import.txt"'))
     parser.add_argument('twitter_username', help='Target account archived by WTD')
     parser.add_argument('responses', nargs='+', metavar='RESPONSE', help='Response JSON/TXT file(s), or folders')
     parser.add_argument('--scan', action='store_true', help='Read-only preview; write/download/render nothing (alias: scan USER RESPONSE)')
