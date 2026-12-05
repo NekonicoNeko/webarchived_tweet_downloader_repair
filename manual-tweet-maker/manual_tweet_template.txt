@@ -1,0 +1,73 @@
+# 手工推文 TXT 模板 — manual-tweet-maker.py
+# 1. 填写 [tweet]、[text]；不知道真实 id 就留空，脚本按 created_at 的分钟生成带标记的合成 ID。
+# 2. 不加 --parent-json：独立推文；加 --parent-json "上级.json"：回复推文。
+# 3. 加 --author-profile-from "作者资料.json" 时，[author] 全部留空，只填 [tweet] author_id。
+# 4. 没有证据的字段请留空，不要把未知数据当作真实数据。JSON 内数组示例请放到相应区块内。
+# 5. created_at 必须带时区；只有分钟时用 2026-12-04T23:45+08:00，精确到秒可用 2026-12-04T23:45:30+08:00。
+# 6. 生成的 JSON 会标记为手工重建，绝不冒充原始 Twitter Response。
+
+[tweet]
+id =
+created_at =2000-00-00T00:00:00Z
+author_id =
+lang = zh
+source =
+possibly_sensitive =
+reply_settings =
+conversation_control_policy =
+retweet_count =
+reply_count =
+favorite_count =
+quote_count =
+bookmark_count =
+view_count =
+favorited =
+retweeted =
+bookmarked =
+truncated =
+
+[text]
+在这里填写推文正文，可自由换行。不要保留这句示例文字。
+[/text]
+
+[author]
+# 不使用 --author-profile-from 才需要填写 username；其余字段可留空。
+username =
+name =
+description =
+location =
+url =
+profile_image_url =
+profile_banner_url =
+created_at =
+protected =
+verified =
+followers_count =
+following_count =
+tweet_count =
+listed_count =
+like_count =
+media_count =
+
+[entities_json]
+{}
+[/entities_json]
+# 选填示例：{"hashtags":[{"text":"tag","indices":[0,4]}],"urls":[],"user_mentions":[],"symbols":[]}
+# indices 使用原始 TweetDetail 的 UTF-16 偏移；不知道就不填，不要猜。
+
+[media_json]
+[]
+[/media_json]
+# 选填示例，放到 [media_json] ... [/media_json] 区块内部：
+# [{"media_key":"3_1234567890123456789","type":"photo","media_url_https":"https://pbs.twimg.com/media/xxxx.jpg"}]
+# 视频需要 type=video、有效缩略图 URL、video_info.variants 内的 mp4 URL。
+
+[tweet_extra_json]
+{}
+[/tweet_extra_json]
+# 可选的其他 WTD/API-v2 推文字段（JSON 对象）；例如 {"edit_controls":{"edits_remaining":0}}
+# 不可覆盖 id、author_id、created_at、text、conversation_id、referenced_tweets 等身份和回复关系字段。
+
+[record]
+text_source = 人工保存的推文原文
+notes =
