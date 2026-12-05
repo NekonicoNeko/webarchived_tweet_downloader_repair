@@ -488,6 +488,11 @@ def iter_timeline_results(node: Any):
         tweet_results = obj(node.get('tweet_results'))
         if tweet_results:
             candidate = obj(tweet_results.get('result'))
+            # Some TweetDetail timeline entries wrap the real Tweet in
+            # TweetWithVisibilityResults.tweet (e.g. restricted reply settings).
+            # Unwrap only this known wrapper; embedded quotes stay context-only.
+            if candidate.get('__typename') == 'TweetWithVisibilityResults':
+                candidate = obj(candidate.get('tweet'))
             if tweet_id(candidate) and (obj(candidate.get('legacy')) or obj(candidate.get('details'))):
                 yield normalize_xweb_tweet(candidate)
             # Tweet wrapper is a leaf: quoted_status_result is context only.
