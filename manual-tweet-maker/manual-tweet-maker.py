@@ -2,14 +2,14 @@
 # -*- coding: utf-8 -*-
 """Create a transparently labeled manual TweetDetail Response from a UTF-8 TXT template.
 
-Works with browser_response_import(48).py (manual profile/full provenance support).
+Works with browser_response_import(49).py (manual profile/full provenance support).
 No network, no WTD archive modification, and never overwrites an existing output.
 
 Usage:
-  python manual_deleted_reply_response.py manual_tweet_template.txt
-  python manual_deleted_reply_response.py manual_tweet_template.txt --parent-json parent.json
-  python manual_deleted_reply_response.py manual_tweet_template.txt --author-profile-from source.json
-  python manual_deleted_reply_response.py manual_tweet_template.txt --parent-json parent.json --author-profile-from source.json
+  python Manual-tweet-maker.py manual_tweet_template.txt
+  python Manual-tweet-maker.py manual_tweet_template.txt --parent-json parent.json
+  python Manual-tweet-maker.py manual_tweet_template.txt --author-profile-from source.json
+  python Manual-tweet-maker.py manual_tweet_template.txt --parent-json parent.json --author-profile-from source.json
 """
 from __future__ import annotations
 
@@ -69,6 +69,37 @@ def parse_datetime(value: str) -> tuple[datetime, str]:
     if precision == 'minute' and (parsed.second or parsed.microsecond):
         raise ValueError('分钟精度的时间不应包含秒数')
     return parsed.astimezone(timezone.utc), precision
+
+
+def make_decimal_synthetic_id(observed: datetime, precision: str) -> tuple[str, int]:
+    """Make a conspicuously decimal-zero-suffixed placeholder in the observed time.
+
+    A Snowflake ID stores time in high *binary* bits. Round UP to a decimal
+    multiple instead, so the written decimal ID visibly ends in zeros.
+    Minute precision: 10 trailing zeros, less than 2.385 seconds into that minute.
+    Second precision: 9 trailing zeros, less than 0.239 seconds into that second.
+    This is a synthetic ID, not an attempt to recover the real tweet ID.
+    """
+    if precision not in ('minute', 'second'):
+        raise ValueError('合成 ID 的时间精度必须为分钟或秒')
+    start = observed.replace(microsecond=0)
+    if precision == 'minute':
+        start = start.replace(second=0)
+    timestamp_ms = round(start.timestamp() * 1000)
+    start_id = (timestamp_ms - EPOCH) << 22
+    if start_id < 0:
+        raise ValueError('时间早于 Twitter Snowflake 的纪元')
+    zeros = 10 if precision == 'minute' else 9
+    step = 10 ** zeros
+    synthetic_id = ((start_id + step - 1) // step) * step
+    decoded = snowflake_time(str(synthetic_id))
+    if precision == 'minute':
+        in_interval = decoded.replace(second=0, microsecond=0) == start
+    else:
+        in_interval = decoded.replace(microsecond=0) == start
+    if not in_interval:
+        raise ValueError('十进制合成 ID 不在填写的时间范围内，拒绝生成')
+    return str(synthetic_id), zeros
 
 
 def parse_optional_time(value: str) -> str:
@@ -513,14 +544,10 @@ def create_response(template: Path, parent_path: Path | None, author_source: Pat
     synthetic = not original_id
     if synthetic:
         when = declared_time  # Preserve the user's actual observed second when supplied.
-        synthetic_minute = when.replace(second=0, microsecond=0)
-        low = round(synthetic_minute.timestamp() * 1000) - EPOCH
-        if low < 0:
-            raise ValueError('时间早于 Twitter Snowflake 的纪元')
-        tid = str(low << 22)
+        precision = declared_precision
+        tid, decimal_zeros = make_decimal_synthetic_id(when, precision)
         if not valid_id(tid):
             raise ValueError('生成的合成 ID 无效')
-        precision = declared_precision
     else:
         tid = original_id
         when = snowflake_time(tid)
@@ -563,7 +590,8 @@ def create_response(template: Path, parent_path: Path | None, author_source: Pat
         'observed_time_utc': (declared_time.isoformat(timespec='seconds').replace('+00:00', 'Z')
                               if declared_time else None),
         'seconds_are_assumed_not_original': synthetic and declared_precision == 'minute',
-        'synthetic_id_method': ('(observed minute UTC milliseconds - Twitter epoch) << 22; low 22 bits zero'
+        'synthetic_id_method': (f'ceil(earliest observed Snowflake ID / 10^{decimal_zeros}) * 10^{decimal_zeros}; '
+                                f'last {decimal_zeros} DECIMAL digits zero; original ID unknown'
                                 if synthetic else None),
         'notes': record.get('notes', ''),
         'limitations': 'Manually reconstructed; fields not supplied in TXT are unknown (WTD may render unknown counts as zero).',
@@ -636,10 +664,13 @@ def main() -> int:
         handle.write('\n')
     print('已生成：' + str(output.resolve()))
     print('模式：' + ('回复' if mode == 'reply' else '独立推文'))
-    print('推文 ID：' + tid + ('（合成 ID，原始 ID 未知）' if synthetic else '（真实 ID）'))
+    # 生成响应时已计算合成 ID；输出阶段直接读取十进制末尾零的真实数量。
+    decimal_zeros = len(tid) - len(tid.rstrip('0')) if synthetic else 0
+    print('推文 ID：' + tid + (f'（十进制末尾 {decimal_zeros} 个零的合成 ID，原始 ID 未知）'
+                           if synthetic else '（真实 ID）'))
     if mode == 'reply':
         print('上级推文 ID：' + response['_manual_reconstruction']['parent_tweet_id'])
-    print('手工标记：_manual_reconstruction（第48版导入器可完整保留作者资料）')
+    print('手工标记：_manual_reconstruction（第49版导入器可完整保留作者资料）')
     print('原始 TXT、来源 JSON 均未修改；没有写入任何 WTD 归档。')
     return 0
 
