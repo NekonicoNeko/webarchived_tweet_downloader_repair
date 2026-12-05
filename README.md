@@ -66,13 +66,16 @@ python "browser_response_import.py" username "response.txt"
 
 支持--json-only、--workers N、--help
 
-python "browser_response_import.py" username media "图片文件名" index "原始媒体URL"  
-补录手动补充的媒体的索引
+python "browser_response_import.py" username media_import "txt"  
+补录手动补充的媒体的索引  
+媒体直接放进归档的media目录，txt每条格式：  
+media=  
+url=  
 
 ————————————————————————————————————————————————————
 
 wtd_archive_diagnose  
-扫描归档文件缺失推文，生成诊断报告  
+扫描归档文件缺失推文+媒体，生成诊断报告  
 
 python wtd_archive_diagnose.py username
 
