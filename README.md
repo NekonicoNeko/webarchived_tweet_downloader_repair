@@ -104,3 +104,8 @@ python "Manual-tweet-maker.py" "manual_tweet_template.txt"
 
 --author-profile-from "作者资料.json"  
 从已知json复用指定author-id的用户信息
+
+————————————————————————————————————————————————————
+
+python "wtd_media_quality_upgrade.py" username  
+扫描本地图片，对比高清url，本地低清图片自动质量升级，原id不可用生成诊断报告（配合媒体半自动恢复扩展使用）
