@@ -16,6 +16,7 @@ Media and HTML generation delegate to WTD's existing implementation.
     python "browser_response_import.py" USER a.txt b.json --json-only
     python "browser_response_import.py" USER response.txt --restore-historical-profile
     python "browser_response_import.py" USER response.json --exclude-ids 1234567890123456789 2345678901234567890
+    python "browser_response_import.py" USER response.json --exclude-ids "excluded_ids.txt"
 
 Default is FULL IMPORT: write missing snapshots, fetch original media URLs,
 automatically repair quote/reply JSON context, then download media and rebuild
@@ -39,8 +40,10 @@ Original response files are neither changed nor removed.
 integrity checks. A malformed/inconsistent media or reply record is rejected;
 no existing WTD snapshot is overwritten. Historical profile restoration remains
 opt-in and is restricted to the verified numeric target author ID.
-Response profile data is preserved by default. --restore-historical-profile
-explicitly enables historical target-account profile restoration using
+Response profile data is preserved by default. A matching numeric target
+ID with a different Response username requires explicit interactive second
+confirmation before importing (scan only reports the warning).
+--restore-historical-profile explicitly enables historical target-account profile restoration using
 existing local WTD JSON, regardless of whether each valid snapshot came
 from Wayback or browser Response import. Identity checks use numeric IDs.
 Console diagnostics are concise Chinese summaries grouped by missing ancestor
@@ -100,6 +103,40 @@ def sequence(value: Any) -> list:
 def valid_id(value: Any) -> str:
     value = string(value).strip()
     return value if ID_RE.fullmatch(value) else ''
+
+
+def parse_excluded_ids(groups: list[list[str]] | None) -> set[str]:
+    """Parse --exclude-ids values: direct IDs, comma lists, and UTF-8 TXT paths.
+
+    TXT lines may contain one or more IDs separated by spaces or commas;
+    blank lines and # comments are ignored. Read everything before import.
+    """
+    excluded: set[str] = set()
+
+    def add_tokens(text: str, source: str) -> None:
+        for token in re.split(r'[\s,]+', text.strip()):
+            if not token:
+                continue
+            if not ID_RE.fullmatch(token):
+                raise ValueError(f'--exclude-ids 中存在无效推文 ID：{token!r}（{source}）')
+            excluded.add(token)
+
+    for group in groups or []:
+        for item in group:
+            # Detect TXT *before* splitting comma-separated direct IDs so
+            # paths can include spaces or commas when quoted by the shell.
+            if Path(item).suffix.lower() == '.txt':
+                path = Path(item).expanduser()
+                try:
+                    content = path.read_text(encoding='utf-8-sig')
+                except (OSError, UnicodeError) as exc:
+                    raise ValueError(f'无法读取 --exclude-ids TXT 文件 {str(path)!r}：{exc}') from exc
+                for line_number, line in enumerate(content.splitlines(), 1):
+                    content_line = line.split('#', 1)[0]
+                    add_tokens(content_line, f'{path} 第 {line_number} 行')
+            else:
+                add_tokens(item, '命令行')
+    return excluded
 
 
 def iso_date(text: Any) -> str:
@@ -680,8 +717,14 @@ def collect_response_files(paths: list[str]) -> list[Path]:
     return found
 
 
-def read_responses(paths: list[Path]) -> tuple[dict, dict, dict, list[str], list[str], Counter]:
-    """Return timeline tweets, quotes, source paths, warnings, errors, stats."""
+def read_responses(paths: list[Path], *,
+                   username_observations: list[tuple[str, str, str, str]] | None = None
+                   ) -> tuple[dict, dict, dict, list[str], list[str], Counter]:
+    """Return timeline tweets, quotes, source paths, warnings, errors, stats.
+
+    Optional observations retain ALL valid source usernames, including ones
+    that would disappear when multiple Responses with the same ID are merged.
+    """
     primary: dict[str, dict] = {}
     quotes: dict[str, dict] = {}
     conflicted: set[str] = set()
@@ -711,6 +754,8 @@ def read_responses(paths: list[Path]) -> tuple[dict, dict, dict, list[str], list
                 errors.append({'kind': 'input', 'sources': [str(path)], 'reason': '推文 ' + (tid or '未知ID') + ' 校验失败，已跳过'})
                 continue
             count_here += 1
+            if username_observations is not None:
+                username_observations.append((user_id(tweet), user_name(tweet), tid, path.name))
             sources[tid].add(str(path))
             if tid in conflicted:
                 continue
@@ -731,6 +776,8 @@ def read_responses(paths: list[Path]) -> tuple[dict, dict, dict, list[str], list
         result = obj(obj(tweet.get('quoted_status_result')).get('result'))
         tid = tweet_id(result)
         if tid and obj(result.get('legacy')) and not author_integrity_issue(result):
+            if username_observations is not None:
+                username_observations.append((user_id(result), user_name(result), tid, '引用推文内容'))
             quotes.setdefault(tid, result)
             get_quote(result, depth + 1)
     for main in primary.values():
@@ -3470,6 +3517,64 @@ def prepare_stage6_existing_updates(core, json_dir: Path, existing: dict[str, Pa
     return pending, report
 
 
+def confirm_response_username_difference(
+    target: str,
+    confirmed_author_id: str,
+    observations: list[tuple[str, str, str, str]],
+    *,
+    scan: bool,
+    restore_historical_profile: bool,
+    prompt=input,
+) -> bool:
+    """Require explicit confirmation before any import writes on target name drift.
+
+    Compare the verified NUMERIC author ID, never the author name alone, and
+    inspect all original Response occurrences rather than just de-duplicated
+    tweets. Other users in reply/quote trees are irrelevant to this safeguard.
+    """
+    differing: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    for uid, name, tid, source in observations:
+        if (uid == confirmed_author_id and name
+                and name.casefold() != target.casefold()):
+            differing[name].add((tid, source))
+    if not differing:
+        return True
+
+    unique_ids = {tid for rows in differing.values() for tid, _ in rows}
+    print('\n' + '=' * 72, flush=True)
+    print('警告：检测到目标作者 ID 的 Response 用户名与归档目标用户名不一致！', flush=True)
+    print(f'归档目标：@{target}；已验证作者 ID：{confirmed_author_id}', flush=True)
+    print(f'涉及 {len(unique_ids)} 条推文、{len(differing)} 种其他用户名：', flush=True)
+    for name, records in sorted(differing.items(), key=lambda pair: pair[0].casefold()):
+        print(f'  Response：@{name}（{len({tid for tid, _ in records})} 条）', flush=True)
+        for tid, source in sorted(records, key=lambda pair: (int(pair[0]), pair[1]))[:5]:
+            print(f'    推文 {tid}；来源 {source}', flush=True)
+        if len(records) > 5:
+            print(f'    其余 {len(records) - 5} 条来源记录未展开', flush=True)
+    if restore_historical_profile:
+        print('当前已开启 --restore-historical-profile；仍需确认原始 Response 用户名差异。', flush=True)
+    else:
+        print('当前【未开启】--restore-historical-profile：继续导入会保留 Response 的用户名及资料！', flush=True)
+        print('如果需要恢复历史用户资料，请取消本次导入并加上 --restore-historical-profile。', flush=True)
+    if scan:
+        print('当前是只读扫描：仅显示警告，不要求确认，也不会写入归档。', flush=True)
+        print('=' * 72, flush=True)
+        return True
+
+    print('为防止误导入，只有手动输入「确认导入」才能继续；直接回车或其他输入将取消。', flush=True)
+    try:
+        response = prompt('二次确认 > ').strip()
+    except (EOFError, KeyboardInterrupt):
+        print('没有收到确认，已取消导入；归档未因本次操作写入。', flush=True)
+        return False
+    if response != '确认导入':
+        print('未确认，已取消导入；归档未因本次操作写入。', flush=True)
+        return False
+    print('已确认用户名差异，继续导入。', flush=True)
+    print('=' * 72, flush=True)
+    return True
+
+
 def main(argv=None) -> int:
     raw_args = list(argv) if argv is not None else sys.argv[1:]
     # `scan USER response.txt` is a readable command; `--scan` is an alias.
@@ -3500,10 +3605,10 @@ def main(argv=None) -> int:
     parser.add_argument('--post-repair-use-x-api', action='store_true',
                         help='Opt in to X Developer API fallback for missing quotes AND reply parents')
     parser.add_argument('--workers', type=int, default=8, metavar='N', help='WTD media/render workers (default: 8)')
-    parser.add_argument('--exclude-ids', nargs='+', action='append', metavar='TWEET_ID',
-                        help='Completely exclude these IDs from the current import, including '
-                             'embedded reply/quote content and online recovery. '
-                             'Use after RESPONSE paths; can be repeated or comma-separated.')
+    parser.add_argument('--exclude-ids', nargs='+', action='append', metavar='ID_OR_TXT',
+                        help='Exclude IDs from current import (including embedded reply/quote '
+                             'content and online recovery). Accept direct IDs, comma-separated '
+                             'IDs or UTF-8 TXT files; can mix/repeat. Use after RESPONSE paths.')
     args = parser.parse_args(raw_args)
     args.scan = args.scan or scan_command
     if not 1 <= args.workers <= 64:
@@ -3515,17 +3620,15 @@ def main(argv=None) -> int:
     target = args.twitter_username.strip().lstrip('@')
     if not USER_RE.fullmatch(target):
         parser.error('Invalid X username')
-    excluded_ids: set[str] = set()
-    for group in args.exclude_ids or []:
-        for item in group:
-            for token in item.split(','):
-                tid = token.strip()
-                if not ID_RE.fullmatch(tid):
-                    parser.error(f'Invalid --exclude-ids tweet ID: {tid!r}')
-                excluded_ids.add(tid)
+    try:
+        excluded_ids = parse_excluded_ids(args.exclude_ids)
+    except ValueError as exc:
+        parser.error(str(exc))
     try:
         files = collect_response_files(args.responses)
-        mains, quoted, sources, warnings, errors, stats = read_responses(files)
+        username_observations: list[tuple[str, str, str, str]] = []
+        mains, quoted, sources, warnings, errors, stats = read_responses(
+            files, username_observations=username_observations)
         info: list[str] = []
         # Import core only at runtime, from the same folder as this helper.
         try:
@@ -3569,6 +3672,14 @@ def main(argv=None) -> int:
             confirmed_author_id = next(iter(matching), '')
         if not confirmed_author_id:
             raise ImportErrorSafe('无法从本地历史 JSON 或响应确定目标账号的作者 ID；未导入。')
+        # Require a second confirmation BEFORE any archive write or local
+        # context-repair operation, even when the differing tweet is a duplicate.
+        if not confirm_response_username_difference(
+            target, confirmed_author_id, username_observations,
+            scan=args.scan,
+            restore_historical_profile=args.restore_historical_profile,
+        ):
+            return 2
         # A user can rename the account; name differences are never identity
         # mismatches once its author ID has been verified.
         target_posts = {tid: tweet for tid, tweet in selected_mains.items()
