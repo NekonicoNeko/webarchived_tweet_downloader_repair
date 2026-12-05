@@ -86,3 +86,18 @@ python wtd_profile_editor.py target "author_id" from ".json"
 
 python wtd_profile_editor.py target "author_id" depend "profile.txt" edit ".json/G:\归档\某账号\json"  
 从 TXT 提取用户资料修改指定 JSON,支持一次修改整个文件夹
+
+————————————————————————————————————————————————————
+
+manual-tweet-maker  
+用于手动制作无法获取原始JSON/TweetDetail的已知推文，可通过导入器导入WTD归档  
+附模板manual_tweet_template.txt
+
+python "Manual-tweet-maker.py" "manual_tweet_template.txt"
+将txt制作为推文json
+
+--parent-json "上级推文.json"  
+制作的推文作为此推文的下级回复
+
+--author-profile-from "作者资料.json"  
+从已知json复用指定author-id的用户信息
