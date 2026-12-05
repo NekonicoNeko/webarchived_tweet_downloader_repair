@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""只读 WTD 归档查漏清单：三个分页、紧凑表格、完整 URL。
+"""只读 WTD 归档查漏清单：四个分页、紧凑表格、完整 URL。
 
 放在 download_archive.py 同目录，按 WTD 的惯例从该目录运行：
     python wtd_archive_diagnose.py 用户名
@@ -223,12 +223,61 @@ class Primary:
     node: dict
     embedded: dict[str, dict]
     errors: set[str]
+    payload: dict | None = None
+    invalid_embedded: set[str] = field(default_factory=set)
 
 
 @dataclass
 class MissingParent:
     children: set[str] = field(default_factory=set)
     categories: set[str] = field(default_factory=set)
+    json_files: set[str] = field(default_factory=set)
+
+
+def quote_reference_ids(node: dict, core) -> list[str]:
+    """跟随 WTD 引用修复器的识别规则：v2、旧版 v1、GraphQL 引用卡片。"""
+    finder = getattr(core, '_wtdq_quote_ids', None)
+    if callable(finder):
+        return [tid for value in finder(core, node) if (tid := ident(value))]
+    ids: list[str] = []
+    def add(value):
+        tid = ident(value)
+        if tid and tid not in ids:
+            ids.append(tid)
+    for ref in listing(node.get('referenced_tweets')):
+        if mapping(ref).get('type') == 'quoted':
+            add(mapping(ref).get('id'))
+    legacy = mapping(node.get('legacy'))
+    for field in ('quoted_status_id_str', 'quoted_status_id'):
+        add(node.get(field))
+        add(legacy.get(field))
+    for key in ('quoted_tweet_results', 'quoted_status_result'):
+        wrap = mapping(node.get(key))
+        add(wrap.get('rest_id'))
+        add(mapping(wrap.get('result')).get('rest_id'))
+    for raw in (node.get('quoted_status_permalink'), legacy.get('quoted_status_permalink')):
+        link = mapping(raw)
+        found = re.search(r'/status/(\d{5,25})(?:\b|/|$)',
+                          string(link.get('expanded') or link.get('expanded_url')))
+        if found:
+            add(found.group(1))
+    return ids
+
+
+def contains_usable_quote(core, payload: dict, quote_id: str, embedded: dict[str, dict]) -> bool:
+    """优先采用 WTD 当前实际渲染/修复使用的引用完整性检查。"""
+    checker = getattr(core, '_wtdq_embedded', None)
+    if callable(checker):
+        return bool(checker(core, payload, quote_id))
+    return quote_id in embedded and usable(embedded[quote_id], quote_id, payload)
+
+
+@dataclass
+class MissingQuote:
+    referrers: set[str] = field(default_factory=set)
+    categories: set[str] = field(default_factory=set)
+    json_files: set[str] = field(default_factory=set)
+
 
 
 class DiagnoseError(RuntimeError):
@@ -328,15 +377,16 @@ def diagnose(core, username: str):
         tid = match.group(2)
         obj = read_json(path)
         if isinstance(obj, dict):
-            embedded, _ = extracts_embedded(obj)
+            embedded, invalid_embedded = extracts_embedded(obj)
             for eid, node in embedded.items():
                 globally_embedded.setdefault(eid, node)
         else:
             embedded = {}
+            invalid_embedded = {}
         node = primary_node(obj, tid, core) if isinstance(obj, dict) else None
         if node is not None and usable(node, tid, obj):
             globally_primary.setdefault(tid, node)
-            primaries.append(Primary(tid, path, node, embedded, cache_errors(obj)))
+            primaries.append(Primary(tid, path, node, embedded, cache_errors(obj), obj, set(invalid_embedded)))
         else:
             # 没有真实内容的主推文无法凭空判断是不是回复。检查现存的部分字段；
             # 若不能确认是根，就不强行塞进②，避免把下级回复错误归类。
@@ -386,6 +436,7 @@ def diagnose(core, username: str):
                 continue
             issue = missing_parents[next_id]
             issue.children.add(post.tid)
+            issue.json_files.add(post.path.name)
             issue.categories.add(classify(next_id, post))
             # 从全局可用的真实内容继续追溯，识别更深处的缺失；
             # 但不会把它当作已经嵌入当前 JSON。
@@ -400,20 +451,62 @@ def diagnose(core, username: str):
                 continue
             issue = missing_parents[failed_id]
             issue.children.add(post.tid)
+            issue.json_files.add(post.path.name)
             issue.categories.add(classify(failed_id, post))
             # 只有本地确实存在有效的上级内容时，旧错误缓存才是独立的
             # 引用异常；真正缺失上级时，旧失败记录不另列为问题。
             if failed_id in globally_primary or failed_id in globally_embedded:
                 issue.categories.add('旧错误缓存仍引用此上级')
 
-    # 已存在且内容有效的同 ID 独立 JSON，说明该推文已经归档。
-    # 原有逐份快照缺失检查不变；此集合仅用于 HTML 第一页的展示分组。
-    return (missing_snapshots, roots_invalid, missing_parents, by_tid,
-            still_unknown, len(all_files), len(snapshots), set(globally_primary))
+    # ④ 以有效主推文为起点，沿已嵌入的引用链逐层检查。
+    # 同一个引用 ID 只显示一行，并保留所有实际引用它的推文 ID。
+    missing_quotes: dict[str, MissingQuote] = defaultdict(MissingQuote)
+    for post in primaries:
+        payload = mapping(post.payload)
+        todo: list[tuple[dict, int]] = [(post.node, 0)]
+        seen: set[str] = set()
+        while todo:
+            current, depth = todo.pop()
+            current_id = node_id(current)
+            if not current_id or current_id in seen or depth > 16:
+                continue
+            seen.add(current_id)
+            for qid in quote_reference_ids(current, core):
+                if qid == current_id:
+                    continue
+                if contains_usable_quote(core, payload, qid, post.embedded):
+                    # 嵌入内容真实可用时继续扫描引用的引用；只是 ID 占位不算。
+                    quoted_node = post.embedded.get(qid)
+                    if quoted_node is None:
+                        finder = getattr(core, 'find_tweet_node_by_id', None)
+                        if callable(finder):
+                            quoted_node = finder(payload, qid)
+                    if isinstance(quoted_node, dict) and usable(quoted_node, qid, payload):
+                        todo.append((quoted_node, depth + 1))
+                    continue
+                issue = missing_quotes[qid]
+                issue.referrers.add(current_id)
+                issue.json_files.add(post.path.name)
+                if qid in globally_primary or qid in globally_embedded:
+                    issue.categories.add('本地有有效内容，但当前 JSON 未正确嵌入')
+                elif qid in post.invalid_embedded or (
+                    callable(getattr(core, 'find_tweet_node_by_id', None))
+                    and isinstance(core.find_tweet_node_by_id(payload, qid), dict)
+                ):
+                    issue.categories.add('当前 JSON 有引用占位，但内容无效')
+                else:
+                    issue.categories.add('本地未找到有效引用推文')
+                # 引用内容虽在 JSON 内，但 WTD 无法通过当前引用边识别时也要报出。
+                finder = getattr(core, '_get_referenced_tweet_ids', None)
+                if callable(finder) and qid not in finder(current, 'quoted'):
+                    issue.categories.add('引用关系未被 WTD 正确识别')
+
+    return (missing_snapshots, roots_invalid, missing_parents, missing_quotes,
+            by_tid, still_unknown, len(all_files), len(snapshots), set(globally_primary))
 
 
 def group_missing_snapshots(missing: list[Snapshot]) -> dict[str, list[Snapshot]]:
-    """仅聚合第一页的展示记录；每个快照仍独立诊断，绝不以同 ID 代替缺失检查。"""
+    """仅聚合第一页展示，逐份快照缺失检查仍保持不变。"""
     grouped: dict[str, list[Snapshot]] = defaultdict(list)
     for snap in sorted(missing, key=lambda item: (int(item.tid), item.timestamp, item.filename, item.original_url)):
         grouped[snap.tid].append(snap)
@@ -421,10 +514,8 @@ def group_missing_snapshots(missing: list[Snapshot]) -> dict[str, list[Snapshot]
 
 
 def grouped_snapshot_link_cell(tid: str, snapshots: list[Snapshot]) -> str:
-    """相同 ID 只显示一份原推文链接，保留全部缺失快照的 Wayback URL 和文件名。"""
     if len(snapshots) == 1:
         return link_cell(tid, snapshots[0])
-
     original = original_link(tid)
     first = snapshots[0]
     first_url = wayback_link(tid, first)
@@ -448,18 +539,15 @@ def grouped_snapshot_link_cell(tid: str, snapshots: list[Snapshot]) -> str:
 
 
 def generate_html(username: str, result) -> str:
-    missing, invalid, parents, by_tid, unknown, _, _, archived_ids = result
+    missing, invalid, parents, quotes, by_tid, unknown, _, _, archived_ids = result
     grouped_missing = group_missing_snapshots(missing)
-    # 同一 ID 已有有效本地 JSON 时，其余快照缺失不是整条推文缺失。
-    # 这部分仍完整列出，只移到第一页最底部并默认折叠。
     pending_groups = {tid: snaps for tid, snaps in grouped_missing.items() if tid not in archived_ids}
     archived_groups = {tid: snaps for tid, snaps in grouped_missing.items() if tid in archived_ids}
 
-    # 勾选状态仅存在于当前浏览器页面，不写回归档、报告或浏览器存储。
+    # 与现有三个页面一致：复选标记只作用于当前 HTML 页面。
     def check_cell(tid: str) -> str:
         return (f'<td class="check"><input type="checkbox" class="row-check" '
                 f'autocomplete="off" aria-label="标记推文 {escape(tid, quote=True)} 已处理"></td>')
-
     def snapshot_rows(groups: dict[str, list[Snapshot]]) -> str:
         parts = []
         for tid, snapshots in groups.items():
@@ -469,21 +557,25 @@ def generate_html(username: str, result) -> str:
                 f'<tr>{check_cell(tid)}<td class="id">{escape(tid)}{count_label}</td>'
                 f'{grouped_snapshot_link_cell(tid, snapshots)}</tr>')
         return ''.join(parts)
-
     rows1 = snapshot_rows(pending_groups)
     rows1_archived = snapshot_rows(archived_groups)
     rows2 = ''.join(
         f'<tr>{check_cell(tid)}<td class="id">{escape(tid)}</td>{link_cell(tid, snap)}</tr>'
         for tid, snap, path in sorted(invalid, key=lambda x: (int(x[0]), x[2].name)))
+    def affected_json_cell(filenames: set[str]) -> str:
+        # 列出的是真正扫描到该缺失关系的独立 JSON 文件，而非嵌入推文的 ID。
+        # 一个缺失 ID 可能涉及多份历史快照，全部保留，避免难以定位。
+        contents = ''.join(
+            f'<span class="json-file">{escape(name)}</span>'
+            for name in sorted(filenames)
+        )
+        return f'<td class="json-files">{contents}</td>'
 
     rows3_parts = []
     for missing_id, issue in sorted(parents.items(), key=lambda kv: int(kv[0])):
         children = ', '.join(sorted(issue.children, key=int))
         categories = issue.categories
-        # 多个来源中状态不一致时优先指出本地是否真的有有效推文。
         if '本地有效内容未正确嵌入，待修复回复链' in categories:
-            # 同一修复动作：已有有效本地内容，但本条回复链尚未正确引用。
-            # 不附加缓存说明，保持问题情况列简洁且可操作。
             reason = '本地有效内容未正确嵌入，待修复回复链'
         elif '本地未找到有效上级推文' in categories:
             reason = '本地未找到有效上级推文'
@@ -498,14 +590,32 @@ def generate_html(username: str, result) -> str:
             f'<td class="children">{escape(children)}</td></tr>')
     rows3 = ''.join(rows3_parts)
 
+    rows4_parts = []
+    for quote_id, issue in sorted(quotes.items(), key=lambda kv: int(kv[0])):
+        reasons = issue.categories
+        if '引用关系未被 WTD 正确识别' in reasons:
+            reason = '引用关系未被 WTD 正确识别'
+        elif '本地有有效内容，但当前 JSON 未正确嵌入' in reasons:
+            reason = '本地有效内容未正确嵌入，待修复引用'
+        elif '当前 JSON 有引用占位，但内容无效' in reasons:
+            reason = '当前 JSON 有引用占位，但内容无效'
+        else:
+            reason = '本地未找到有效引用推文'
+        referrers = ', '.join(sorted(issue.referrers, key=int))
+        rows4_parts.append(
+            f'<tr>{check_cell(quote_id)}<td class="id">{escape(quote_id)}</td>'
+            f'{link_cell(quote_id, find_best_snapshot(by_tid, quote_id))}'
+            f'<td class="state">{escape(reason)}</td>'
+            f'<td class="children">{escape(referrers)}</td>'
+            f'{affected_json_cell(issue.json_files)}</tr>')
+    rows4 = ''.join(rows4_parts)
+
     def table(rows: str, headers: list[str], empty_text: str = '无缺失记录') -> str:
-        # 为第一列显式设置表头与列宽：即使分页没有问题行，也不能被自动均分。
         th = ''.join(('<th class="check">' if i == 0 else '<th>') + escape(h) + '</th>'
                      for i, h in enumerate(headers))
         return (f'<table><colgroup><col class="check-col"></colgroup><thead><tr>{th}</tr></thead><tbody>'
                 + (rows if rows else f'<tr><td colspan="{len(headers)}" class="empty">{escape(empty_text)}</td></tr>')
                 + '</tbody></table>')
-
     panel1 = table(rows1, ['已处理', '推文 ID', '链接'], '没有尚未归档的推文')
     archived_snapshot_count = sum(len(snaps) for snaps in archived_groups.values())
     panel1_archived = (
@@ -518,7 +628,8 @@ def generate_html(username: str, result) -> str:
     ) if archived_groups else ''
     panel2 = table(rows2, ['已处理', '推文 ID', '链接'])
     panel3 = table(rows3, ['已处理', '缺失上级 ID', '链接', '问题情况', '受影响下级回复'])
-    # HTML 离线、无外链 JS/CSS、无库、无网络请求；三个分页，无多余统计图。
+    panel4 = table(rows4, ['已处理', '缺失引用 ID', '链接', '问题情况', '受影响推文ID', '受影响的JSON'])
+    # HTML 完全离线；保留 GitHub 最新版的勾选、折叠、样式。
     return '''<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>WTD 归档诊断 - ''' + escape(username) + '''</title>
@@ -554,6 +665,8 @@ td.urls a:hover{text-decoration:underline}
 .snapshot-entry:first-of-type{margin-top:5px}
 .snapshot-file{display:block;color:light-dark(#777,#aaa);font-size:11px;overflow-wrap:anywhere}
 td.state{min-width:190px;width:240px}td.children{min-width:210px;font-family:Consolas,monospace;overflow-wrap:anywhere}
+td.json-files{min-width:240px;font-family:Consolas,monospace;overflow-wrap:anywhere}
+.json-file{display:block;white-space:normal}
 td.empty{text-align:center;color:gray;padding:14px}
 </style></head><body>
 <h1>WTD 归档诊断 · @''' + escape(username) + '''</h1>
@@ -561,10 +674,12 @@ td.empty{text-align:center;color:gray;padding:14px}
 <button role="tab" type="button" aria-selected="true" aria-controls="p1" id="t1">① 快照未归档（''' + str(len(pending_groups)) + ''' 条待补 / ''' + str(len(archived_groups)) + ''' 条已归档折叠）</button>
 <button role="tab" type="button" aria-selected="false" aria-controls="p2" id="t2">② 本地根推文内容无效（''' + str(len(invalid)) + '''）</button>
 <button role="tab" type="button" aria-selected="false" aria-controls="p3" id="t3">③ 上级回复链缺失（''' + str(len(parents)) + '''）</button>
+<button role="tab" type="button" aria-selected="false" aria-controls="p4" id="t4">④ 引用推文缺失（''' + str(len(quotes)) + '''）</button>
 </nav>
 <section role="tabpanel" id="p1" aria-labelledby="t1"><div class="table-wrap">''' + panel1 + '''</div>''' + panel1_archived + '''</section>
 <section role="tabpanel" id="p2" aria-labelledby="t2" hidden><div class="table-wrap">''' + panel2 + '''</div></section>
 <section role="tabpanel" id="p3" aria-labelledby="t3" hidden><div class="table-wrap">''' + panel3 + '''</div></section>
+<section role="tabpanel" id="p4" aria-labelledby="t4" hidden><div class="table-wrap">''' + panel4 + '''</div></section>
 <script>
 const tabs=[...document.querySelectorAll('[role="tab"]')];
 for(const tab of tabs)tab.addEventListener('click',()=>{for(const other of tabs){const active=other===tab;other.setAttribute('aria-selected',String(active));document.getElementById(other.getAttribute('aria-controls')).hidden=!active;}});
@@ -576,9 +691,8 @@ for(const checkbox of document.querySelectorAll('.row-check')){
 }
 </script></body></html>'''
 
-
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description='只读扫描 WTD 归档，输出三个分页的 HTML 缺失清单')
+    parser = argparse.ArgumentParser(description='只读扫描 WTD 归档，输出四个分页的 HTML 缺失清单')
     parser.add_argument('username', help='WTD 账号用户名（不带 @ 亦可）')
     parser.add_argument('--output', type=Path, help='自定义诊断 HTML 输出路径（默认用户归档目录）')
     args = parser.parse_args(argv)
@@ -607,13 +721,14 @@ def main(argv=None) -> int:
         if not out.parent.is_dir():
             raise DiagnoseError(f'报告目标目录不存在：{out.parent}')
         out.write_text(generate_html(name, result), encoding='utf-8')
-        missing, invalid, parents, _, unknown, nfiles, nsnaps, archived_ids = result
+        missing, invalid, parents, quotes, _, unknown, nfiles, nsnaps, archived_ids = result
+        print(f'检查完成：{nsnaps} 条快照清单记录、{nfiles} 份本地 JSON。')
         grouped_missing = group_missing_snapshots(missing)
         archived_count = sum(tid in archived_ids for tid in grouped_missing)
-        print(f'检查完成：{nsnaps} 条快照清单记录、{nfiles} 份本地 JSON。')
         print(f'① 快照未归档 {len(grouped_missing)} 条推文、{len(missing)} 份快照'
               f'（其中 {archived_count} 条 ID 已有有效本地 JSON，已在 HTML 底部折叠）；'
-              f'② 根推文内容无效 {len(invalid)}；③ 缺失上级 {len(parents)}。')
+              f'② 根推文内容无效 {len(invalid)}；③ 缺失上级 {len(parents)}；'
+              f'④ 缺失引用 {len(quotes)}。')
         if unknown:
             print(f'注意：{len(unknown)} 份无效 JSON 不能可靠判定是否为根推文，'
                   '为避免混入②或③，未强行分类。')
