@@ -66,7 +66,7 @@ python "browser_response_import.py" username "response.txt"
 
 支持--json-only、--workers N、--help
 
-python "browser_response_import.py" username media_import "txt"  
+python "browser_response_import.py" username media_import "media_import.txt"  
 补录手动补充的媒体的索引  
 媒体直接放进归档的media目录，txt每条格式：  
 media=  
