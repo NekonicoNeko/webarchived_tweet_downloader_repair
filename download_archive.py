@@ -6250,6 +6250,122 @@ def repair_missing_media_from_snapshot_records(
     return total_jobs, missing_before, repaired_count, missing_after
 
 
+# WTD_HTML_ENTITY_AUTO_DECODE_V4 (display-only; original JSON unchanged)
+# WTD_NESTED_QUOTE_HTML_V5
+# Render only embedded/local quote-chain nodes: this display path does not
+# repair, fetch or persist tweet JSON, and does not alter any root tweet data.
+def _wtd_nested_quote_media_html(
+    info, timestamp, media_dir, asset_dir_name, image_cache, negative_cache,
+    policy, retry_forbidden_media,
+):
+    items = []
+    missing = []
+    for media in info.media:
+        if media.kind == "image":
+            if not media.url:
+                missing.append("image")
+                continue
+            path = download_image_asset(
+                media.url, timestamp, media_dir, asset_dir_name, image_cache,
+                negative_cache,
+                download_missing=policy.should_download_kind("image"),
+                retry_forbidden_media=retry_forbidden_media,
+                allow_wayback_fallback=policy.allow_wayback_fallback,
+                allow_closest_cdx_lookup=policy.allow_closest_cdx_lookup,
+            )
+            if path:
+                items.append(
+                    f"      <div class='tweet-media-item'><img src='{html.escape(path)}' loading='lazy' decoding='async'/></div>\n"
+                )
+            else:
+                missing.append("image")
+        elif media.kind == "video":
+            if not media.url:
+                missing.append("video")
+                continue
+            path = download_video_asset(
+                media.url, timestamp, media_dir, asset_dir_name, image_cache,
+                negative_cache,
+                download_missing=policy.should_download_kind("video"),
+                retry_forbidden_media=retry_forbidden_media,
+                allow_wayback_fallback=policy.allow_wayback_fallback,
+                allow_closest_cdx_lookup=policy.allow_closest_cdx_lookup,
+            )
+            if path:
+                poster = ""
+                if media.poster_url:
+                    poster_path = download_image_asset(
+                        media.poster_url, timestamp, media_dir, asset_dir_name,
+                        image_cache, negative_cache,
+                        download_missing=policy.should_download_kind("video"),
+                        retry_forbidden_media=retry_forbidden_media,
+                        allow_wayback_fallback=policy.allow_wayback_fallback,
+                        allow_closest_cdx_lookup=policy.allow_closest_cdx_lookup,
+                    )
+                    if poster_path:
+                        poster = f" poster='{html.escape(poster_path)}'"
+                mime = media.content_type or "video/mp4"
+                items.append(
+                    f"      <div class='tweet-media-item'><video class='tweet-video' controls preload='none' playsinline{poster}>"
+                    f"<source src='{html.escape(path)}' type='{html.escape(mime)}'/></video></div>\n"
+                )
+            else:
+                missing.append("video")
+    media_html = (
+        "    <div class='tweet-media'>\n" + "".join(items) + "    </div>\n"
+        if items else ""
+    )
+    return media_html + render_media_unavailable_html(missing, indent="    ")
+
+
+def _wtd_render_nested_quote_cards(
+    data, parent_id, timestamp, media_dir, asset_dir_name, image_cache,
+    negative_cache, policy, retry_forbidden_media, ancestors, depth=0,
+):
+    # Quote repair supports up to 16 levels. Guard against malformed cycles
+    # and arbitrarily deep hostile JSON; no external quote lookups are made.
+    if depth >= 16 or not parent_id:
+        return ""
+    parent = find_tweet_node_by_id(data, parent_id)
+    if parent is None:
+        return ""
+    rendered = []
+    handled = set()
+    for quote_id in _get_referenced_tweet_ids(parent, "quoted"):
+        if quote_id in ancestors or quote_id in handled:
+            continue
+        handled.add(quote_id)
+        node = find_tweet_node_by_id(data, quote_id)
+        if node is not None:
+            info = _build_referenced_tweet_info_from_payload(data, quote_id, "quoted")
+            if info is not None and not (info.text or info.media):
+                info = None
+        else:
+            info = None
+        if info is None:
+            info = _build_missing_referenced_tweet_info(
+                data, parent, "quoted", quote_id
+            )
+        child_html = ""
+        if node is not None and not info.unavailable_reason:
+            child_html = _wtd_render_nested_quote_cards(
+                data, quote_id, timestamp, media_dir, asset_dir_name,
+                image_cache, negative_cache, policy, retry_forbidden_media,
+                ancestors | {quote_id}, depth + 1,
+            )
+        media_html = _wtd_nested_quote_media_html(
+            info, timestamp, media_dir, asset_dir_name, image_cache,
+            negative_cache, policy, retry_forbidden_media,
+        )
+        rendered.append(render_compact_tweet_blockquote(
+            kind="quoted", text=info.text, author=info.author,
+            display_name=info.display_name, created_at=info.created_at,
+            url=info.url, media_html=media_html,
+            unavailable_reason=info.unavailable_reason,
+            extra_class="wtd-nested-quote", nested_html=child_html,
+        ))
+    return "".join(rendered)
+
 def render_compact_tweet_blockquote(
     *,
     kind: str,
@@ -6261,8 +6377,9 @@ def render_compact_tweet_blockquote(
     media_html: str = "",
     unavailable_reason: str = "",
     extra_class: str = "",
+    nested_html: str = "",
 ) -> str:
-    safe_text = html.escape(text).replace("\n", "<br/>\n")
+    safe_text = html.escape(html.unescape(text)).replace("\n", "<br/>\n")
     header_parts = []
     if display_name:
         header_parts.append(f"<span class='tweet-ref-name'>{html.escape(display_name)}</span>")
@@ -6289,6 +6406,7 @@ def render_compact_tweet_blockquote(
         f"{text_html}"
         f"{media_html}"
         f"{time_html}"
+        f"{nested_html}"
         "  </blockquote>\n"
     )
 
@@ -6397,7 +6515,7 @@ def render_snapshot_entry(
     if not text and not media_items:
         return None
 
-    safe_text = html.escape(text).replace("\n", "<br/>\n")
+    safe_text = html.escape(html.unescape(text)).replace("\n", "<br/>\n")
     text_html = f"  <p>{safe_text}</p>\n" if safe_text else ""
     safe_url = html.escape(record.original_url)
     json_relative_path = f"{asset_dir_name}/json/{record.json_path.name}"
@@ -6504,7 +6622,7 @@ def render_snapshot_entry(
     reply_chain_count = 0
     comment_parent_entries: List[ArchiveEntry] = []
     for rt in ref_tweets:
-        rt_safe_text = html.escape(rt.text).replace("\n", "<br/>\n")
+        rt_safe_text = html.escape(html.unescape(rt.text)).replace("\n", "<br/>\n")
         rt_missing_class = " tweet-ref-missing" if rt.unavailable_reason else ""
         # Author header: display name + @username
         rt_header_parts = []
@@ -6585,6 +6703,16 @@ def render_snapshot_entry(
         if rt_media_parts:
             rt_media_html = "    <div class='tweet-media'>\n" + "".join(rt_media_parts) + "    </div>\n"
         rt_media_unavailable_html = render_media_unavailable_html(rt_missing_media_kinds, indent="    ")
+        rt_nested_quote_html = ""
+        if rt.kind == "quoted":
+            rt_id_for_nested = rt.tweet_id or _tweet_id_from_url(rt.url)
+            if rt_id_for_nested:
+                rt_nested_quote_html = _wtd_render_nested_quote_cards(
+                    data, rt_id_for_nested, record.timestamp, media_dir,
+                    asset_dir_name, image_cache, negative_cache, policy,
+                    retry_forbidden_media,
+                    {tweet_id, rt_id_for_nested},
+                )
         rt_display_body_text = rt.text or media_unavailable_text(rt_missing_media_kinds)
         rt_time_html = ""
         if rt.created_at and rt.url:
@@ -6600,6 +6728,7 @@ def render_snapshot_entry(
             f"{rt_media_html}"
             f"{rt_media_unavailable_html}"
             f"{rt_time_html}"
+            f"{rt_nested_quote_html}"
             "  </blockquote>\n"
         )
         if rt.kind == "quoted":
