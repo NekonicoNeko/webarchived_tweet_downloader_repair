@@ -8,7 +8,8 @@ HTML生成已适配下级回复独立归档
 修复HTML将所有带评论树的根推文也显示在“回复”栏中的问题  
 --refresh-snapshots改为增量合并机制  
 增加了指定时间范围参数--tweet-after 2020-01-01 --tweet-before 2024-01-01，UTC时间，支持 YYYY-MM-DD 或 YYYYMMDD  
-增加了修复引用推文参数--repair-quote-depth --quote-repair-scan
+增加了修复引用推文参数--repair-quote-depth --quote-repair-scan  
+增加blacklist功能：账号归档根目录中建立 excluded_tweet_ids.txt，每行一个推文 ID，blacklist中的推文 ID 不会进入 CDX/API 下载流程、snapshots清单
 
 ————————————————————————————————————————————————————
 
