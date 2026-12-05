@@ -11,7 +11,7 @@ Media and HTML generation delegate to WTD's existing implementation.
 
     python "browser_response_import.py" USER response.txt
     python "browser_response_import.py" USER responses/
-    python "browser_response_import.py" USER media "FILENAME.jpg" index "ORIGINAL_MEDIA_URL"
+    python "browser_response_import.py" USER media_import "media_import.txt"
     python "browser_response_import.py" scan USER response.txt
     python "browser_response_import.py" USER a.txt b.json --json-only
     python "browser_response_import.py" USER response.txt --restore-historical-profile
@@ -2985,35 +2985,67 @@ def run_post_import_repairs(core, target: str, asset_dir: Path, json_dir: Path,
 
 
 
-def manual_media_import(argv: list[str]) -> int:
-    """Register an existing media file against an actual WTD-rendered URL.
+def parse_media_import_txt(path: Path) -> list[tuple[int, str, str]]:
+    """Read ordered media= / url= records; fail closed on malformed input."""
+    try:
+        content = path.read_text(encoding='utf-8-sig')
+    except (OSError, UnicodeError) as exc:
+        raise ImportErrorSafe(f'无法读取补录 TXT：{path}（{exc}）') from exc
+    entries: list[tuple[int, str, str]] = []
+    current_media: str | None = None
+    media_line = 0
+    for line_no, raw_line in enumerate(content.splitlines(), 1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        field, separator, value = line.partition('=')
+        if not separator or field not in ('media', 'url'):
+            raise ImportErrorSafe(f'TXT 第 {line_no} 行格式错误：只接受 media= 和 url=。')
+        value = value.strip()
+        if field == 'media':
+            if current_media is not None:
+                raise ImportErrorSafe(f'TXT 第 {line_no} 行遇到新的 media=，但第 {media_line} 行缺少 url=。')
+            if not value:
+                raise ImportErrorSafe(f'TXT 第 {line_no} 行 media= 为空；请填入 media 文件夹中的真实文件名。')
+            current_media = value
+            media_line = line_no
+        else:
+            if current_media is None:
+                raise ImportErrorSafe(f'TXT 第 {line_no} 行 url= 前面没有 media=。')
+            if not value:
+                raise ImportErrorSafe(f'TXT 第 {line_no} 行 url= 为空。')
+            entries.append((media_line, current_media, value))
+            current_media = None
+    if current_media is not None:
+        raise ImportErrorSafe(f'TXT 第 {media_line} 行 media= 缺少配对的 url=。')
+    if not entries:
+        raise ImportErrorSafe('TXT 中没有 media= / url= 补录记录。')
+    return entries
 
-    Command: USER media FILENAME index ORIGINAL_URL
-    This path neither downloads media nor writes original snapshot JSON.
+
+def manual_media_import(argv: list[str]) -> int:
+    """Batch-register local files into WTD's media index, then rebuild HTML once.
+
+    Command: USER media_import FILE.txt
+    Only index/negative-index and generated HTML outputs may change; original
+    snapshot JSON and media files are never written by this operation.
     """
     from urllib.parse import urlsplit
 
-    usage = ('用法：python "browser_response_import.py" USER media '
-             '"媒体文件名" index "JSON中的原始媒体URL"')
-    if len(argv) != 5 or argv[1] != 'media' or argv[3] != 'index':
+    usage = ('用法：python "browser_response_import.py" USER media_import "补录列表.txt"'
+             '\nTXT 中每条记录依次填写：media=文件名\nurl=原始媒体URL')
+    if len(argv) != 3 or argv[1] != 'media_import':
         print('错误：参数不完整或顺序有误。\n' + usage, file=sys.stderr)
         return 1
 
     target = argv[0].strip().lstrip('@')
-    name = argv[2]
-    url = argv[4]
     if not USER_RE.fullmatch(target):
         print('错误：无效的目标账号名。', file=sys.stderr)
         return 1
-    if not name or name in {'.', '..'} or '/' in name or '\\' in name or ':' in name:
-        print('错误：media 后面只能填写 media 文件夹里的文件名，不能填写路径。', file=sys.stderr)
-        return 1
-    if not url or url != url.strip() or any(ch.isspace() for ch in url):
-        print('错误：原始媒体 URL 不能为空，也不能包含空白字符。', file=sys.stderr)
-        return 1
-    parsed = urlsplit(url)
-    if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password:
-        print('错误：index 后面必须填写有效的原始 http(s) 媒体 URL。', file=sys.stderr)
+    try:
+        entries = parse_media_import_txt(Path(argv[2]).expanduser())
+    except ImportErrorSafe as exc:
+        print('错误：' + str(exc), file=sys.stderr)
         return 1
 
     try:
@@ -3024,64 +3056,6 @@ def manual_media_import(argv: list[str]) -> int:
 
     try:
         output_path, asset_dir, media_dir, json_dir, asset_name = core.build_output_paths(target)
-        media_root = media_dir.resolve()
-        file_path = (media_dir / name).resolve()
-        if file_path.parent != media_root or not file_path.is_file():
-            raise ImportErrorSafe('找不到媒体文件：' + str(media_dir / name))
-        if file_path.stat().st_size == 0:
-            raise ImportErrorSafe('媒体文件为空，未写入索引。')
-        if not core.is_twitter_media_asset_url(url):
-            raise ImportErrorSafe('不是 WTD 支持的原始 Twitter 媒体 URL；请勿填写 Wayback 快照链接。')
-
-        records = core.load_snapshot_records(asset_dir, json_dir, target)
-        available = [rec for rec in records if rec.json_path.is_file()]
-        if not available:
-            raise ImportErrorSafe('归档中没有可供检查和重建的推文 JSON。')
-
-        # Validate against the media that WTD's offline renderer actually
-        # selects, not an arbitrary text string or an unused video variant.
-        source_json = None
-        media_kind = ''
-        for rec in available:
-            payload = core.load_snapshot_json(rec.json_path)
-            if not isinstance(payload, dict):
-                continue
-            _, items, _, references = core.extract_tweet_content(
-                payload, rec.original_url,
-                x_bearer_token='', x_api_reply_chain_depth=0,
-                reply_chain_lookup_context=core.ReplyChainLookupContext(
-                    use_local_json=False, use_wayback=False,
-                    allow_conversation_wayback=False),
-                allow_reply_chain_media_lookup=False,
-            )
-            all_items = list(items)
-            for ref in references:
-                all_items.extend(ref.media)
-            for item in all_items:
-                if item.url == url:
-                    source_json = rec.json_path
-                    media_kind = item.kind
-                    break
-                if item.poster_url == url:
-                    source_json = rec.json_path
-                    media_kind = 'image'
-                    break
-            if source_json is not None:
-                break
-        if source_json is None:
-            raise ImportErrorSafe('这个原始 URL 不在现有 JSON 被 WTD 识别的媒体引用中；未修改任何索引。'
-                                  '请检查 URL 是否与 JSON 完全一致、视频是否选中了另一种清晰度。')
-
-        image_suffixes = {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.avif', '.svg'}
-        video_suffixes = {'.mp4', '.m4v', '.mov', '.webm'}
-        suffix = file_path.suffix.lower()
-        if media_kind == 'image' and suffix not in image_suffixes:
-            raise ImportErrorSafe('WTD 将此 URL 识别为图片，但本地文件扩展名不是图片格式。')
-        if media_kind == 'video' and suffix not in video_suffixes:
-            raise ImportErrorSafe('WTD 将此 URL 识别为视频，但本地文件扩展名不是视频格式。')
-        if media_kind not in ('image', 'video'):
-            raise ImportErrorSafe('无法识别该媒体类型，未修改任何索引。')
-
         index_path = core.media_index_path(asset_dir)
         negative_path = core.media_negative_index_path(asset_dir)
         if index_path.exists():
@@ -3107,18 +3081,123 @@ def manual_media_import(argv: list[str]) -> int:
                 or not isinstance(negative_payload.get('entries'), dict)):
                 raise ImportErrorSafe('media_negative_index.json 结构或版本不支持，未修改。')
 
-        relative_path = f'{asset_name}/media/{name}'
-        current = media_index.get(url)
-        if current and current != relative_path:
-            prefix = f'{asset_name}/media/'
-            if current.startswith(prefix) and (media_dir / Path(current).name).is_file():
-                raise ImportErrorSafe('该原始 URL 已映射到另一个实际存在的媒体文件：' + current
-                                      + '。为防止覆盖正确映射，本次未修改。')
-        add_mapping = current != relative_path
-        remove_failure = bool(negative_payload and url in negative_payload['entries'])
+        records = core.load_snapshot_records(asset_dir, json_dir, target)
+        available = [rec for rec in records if rec.json_path.is_file()]
+        if not available:
+            raise ImportErrorSafe('归档中没有可供检查和重建的推文 JSON。')
+
+        # One pass through snapshots, irrespective of the batch size.  Only
+        # media actually selected by WTD's offline renderer may be registered.
+        requested_urls = {url for _, _, url in entries}
+        known_urls: dict[str, str] = {}
+        context = core.ReplyChainLookupContext(
+            use_local_json=False, use_wayback=False,
+            allow_conversation_wayback=False)
+        for rec in available:
+            if requested_urls.issubset(known_urls):
+                break
+            payload = core.load_snapshot_json(rec.json_path)
+            if not isinstance(payload, dict):
+                continue
+            try:
+                _, media_items, _, references = core.extract_tweet_content(
+                    payload, rec.original_url,
+                    x_bearer_token='', x_api_reply_chain_depth=0,
+                    reply_chain_lookup_context=context,
+                    allow_reply_chain_media_lookup=False,
+                )
+            except Exception as exc:
+                print(f'警告：跳过无法读取媒体引用的 JSON {rec.json_path.name}：{exc}',
+                      file=sys.stderr)
+                continue
+            all_items = list(media_items)
+            for ref in references:
+                all_items.extend(getattr(ref, 'media', []))
+            for item in all_items:
+                if item.url in requested_urls:
+                    known_urls[item.url] = item.kind
+                if item.poster_url in requested_urls:
+                    known_urls[item.poster_url] = 'image'
+
+        image_suffixes = {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.avif', '.svg'}
+        video_suffixes = {'.mp4', '.m4v', '.mov', '.webm'}
+        media_root = media_dir.resolve()
+        prefix = f'{asset_name}/media/'
+        accepted: dict[str, str] = {}
+        failed: list[str] = []
+        duplicates = 0
+        for line_no, name, url in entries:
+            label = f'第 {line_no} 行 {name}：'
+            reason = ''
+            if not name or name in {'.', '..'} or '/' in name or '\\' in name or ':' in name:
+                reason = 'media 必须是 media 文件夹下的纯文件名，不允许路径。'
+            elif not url or any(ch.isspace() for ch in url):
+                reason = '原始媒体 URL 不能包含空白字符。'
+            else:
+                try:
+                    parsed = urlsplit(url)
+                    is_supported = (parsed.scheme in ('http', 'https') and bool(parsed.hostname)
+                                    and not parsed.username and not parsed.password
+                                    and core.is_twitter_media_asset_url(url))
+                except (ValueError, TypeError):
+                    is_supported = False
+                if not is_supported:
+                    reason = 'url 不是 WTD 支持的原始 Twitter 媒体 URL（不能填写 Wayback URL）。'
+            if not reason and url not in known_urls:
+                reason = ('这个 URL 不在归档 JSON 中 WTD 实际选用的媒体引用里；'
+                          '请确认与 JSON 完全一致，视频是否使用正确清晰度。')
+            if not reason:
+                media_kind = known_urls[url]
+                suffix = Path(name).suffix.lower()
+                if media_kind == 'image' and suffix not in image_suffixes:
+                    reason = 'JSON 中是图片/缩略图 URL，但本地文件扩展名不是图片格式。'
+                elif media_kind == 'video' and suffix not in video_suffixes:
+                    reason = 'JSON 中是视频 URL，但本地文件扩展名不是视频格式。'
+                elif media_kind not in ('image', 'video'):
+                    reason = '无法识别媒体类型。'
+            if not reason:
+                file_path = (media_dir / name).resolve()
+                if file_path.parent != media_root or not file_path.is_file():
+                    reason = '找不到指定的本地媒体文件。'
+                elif file_path.stat().st_size == 0:
+                    reason = '本地媒体文件为空（0 字节）。'
+            if not reason:
+                relative = prefix + name
+                previous = media_index.get(url)
+                if previous and previous != relative:
+                    old_name = previous[len(prefix):] if previous.startswith(prefix) else ''
+                    if (old_name and '/' not in old_name and '\\' not in old_name
+                            and (media_dir / old_name).is_file()):
+                        reason = '原始 URL 已映射到另一个仍存在的媒体文件：' + previous
+                if url in accepted:
+                    if accepted[url] == relative:
+                        duplicates += 1
+                        continue
+                    reason = 'TXT 中同一 URL 对应多个文件；保留先出现的有效条目，不覆盖。'
+            if reason:
+                failed.append(label + reason)
+            else:
+                accepted[url] = relative
+
+        if not accepted:
+            for detail in failed:
+                print('跳过：' + detail, file=sys.stderr)
+            raise ImportErrorSafe('所有补录记录均未通过校验，未修改索引，也未重建 HTML。')
+
+        added = 0
+        unchanged = 0
+        cleaned = 0
+        for url, relative in accepted.items():
+            if media_index.get(url) != relative:
+                media_index[url] = relative
+                added += 1
+            else:
+                unchanged += 1
+            if negative_payload and url in negative_payload['entries']:
+                del negative_payload['entries'][url]
+                cleaned += 1
 
         def write_json_atomic(path: Path, payload: dict) -> None:
-            """Commit a complete JSON payload using a same-directory temp file."""
             fd, temp_name = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=path.parent)
             try:
                 with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as stream:
@@ -3130,20 +3209,19 @@ def manual_media_import(argv: list[str]) -> int:
             finally:
                 Path(temp_name).unlink(missing_ok=True)
 
-        if add_mapping:
-            media_index[url] = relative_path
+        if added:
             write_json_atomic(index_path, media_index)
-        if remove_failure:
-            negative_payload['entries'].pop(url)
+        if cleaned:
             write_json_atomic(negative_path, negative_payload)
 
-        print('手动媒体补录：本地文件已确认；归档 JSON 中的媒体引用已确认。')
-        print('媒体映射：' + ('已添加。' if add_mapping else '已经存在，无需修改。'))
-        print('失败记录：' + ('已清理对应 URL。' if remove_failure else '没有对应失败记录，无需清理。'))
-        print('正在运行 WTD：使用本地媒体重建 HTML 和索引……', flush=True)
-        # This command is strictly a media-index + HTML operation. WTD's
-        # renderer can opportunistically refresh reply-media JSON caches even
-        # in offline mode; do not persist those unrelated JSON changes here.
+        print(f'媒体批量补录：TXT 共 {len(entries)} 项；有效 {len(accepted)}；'
+              f'新增映射 {added}；已有映射 {unchanged}；重复 {duplicates}；'
+              f'跳过 {len(failed)}；清理失败记录 {cleaned}。')
+        for detail in failed:
+            print('跳过：' + detail)
+        print('正在运行 WTD：使用本地媒体重建 HTML 和索引（仅执行一次）……', flush=True)
+        # Offline render may refresh reply-media caches. Prevent any such
+        # unrelated mutation to original tweet JSON during index repair.
         original_json_writer = core.write_snapshot_json_payload
         try:
             core.write_snapshot_json_payload = lambda *_a, **_kw: None
@@ -3159,15 +3237,15 @@ def manual_media_import(argv: list[str]) -> int:
         expected = [job[2] for job in core.get_archive_output_jobs(output_path)]
         expected.append(output_path.with_name('index.html'))
         if any(not path.is_file() for path in expected):
-            raise ImportErrorSafe('WTD 未生成全部 HTML/索引输出。媒体映射已经保存，可以重试此命令。')
+            raise ImportErrorSafe('WTD 未生成全部 HTML/索引输出；媒体映射已保存，可重新运行此命令。')
         print(f'WTD 处理完成：{len(available)} 条本地推文，{len(written_paths)} 个 HTML/索引输出。')
-        print('手动媒体补录完成。')
-        return 0
+        print('媒体批量补录完成。' if not failed else '媒体批量补录部分完成：跳过条目见上方。')
+        return 0 if not failed else 2
     except (OSError, ImportErrorSafe) as exc:
         print('错误：' + str(exc), file=sys.stderr)
         return 1
     except Exception as exc:
-        print(f'错误：手动媒体补录或 HTML 重建失败：{type(exc).__name__}: {exc}', file=sys.stderr)
+        print(f'错误：媒体批量补录或 HTML 重建失败：{type(exc).__name__}: {exc}', file=sys.stderr)
         return 2
 
 
@@ -3337,7 +3415,7 @@ def main(argv=None) -> int:
     raw_args = list(argv) if argv is not None else sys.argv[1:]
     # `scan USER response.txt` is a readable command; `--scan` is an alias.
     # Neither requires an --apply flag: the normal/default action is import.
-    if len(raw_args) >= 2 and raw_args[1] == 'media':
+    if len(raw_args) >= 2 and raw_args[1] == 'media_import':
         return manual_media_import(raw_args)
     scan_command = bool(raw_args and raw_args[0] == 'scan')
     if scan_command:
@@ -3345,8 +3423,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description='Import captured X GraphQL Responses into complete WTD archives '
                     '(JSON, media, HTML, sorted views and index). Default: import.',
-        epilog=('单独补录已有媒体：python "browser_response_import.py" USER media '
-                '"媒体文件名" index "原始媒体URL"'))
+        epilog=('批量补录已有媒体：python "browser_response_import.py" USER media_import "media_import.txt"'))
     parser.add_argument('twitter_username', help='Target account archived by WTD')
     parser.add_argument('responses', nargs='+', metavar='RESPONSE', help='Response JSON/TXT file(s), or folders')
     parser.add_argument('--scan', action='store_true', help='Read-only preview; write/download/render nothing (alias: scan USER RESPONSE)')

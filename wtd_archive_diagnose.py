@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""只读 WTD 归档查漏清单：四个分页、紧凑表格、完整 URL。
+"""只读 WTD 归档查漏清单：五个分页、紧凑表格、完整 URL。
 
 放在 download_archive.py 同目录，按 WTD 的惯例从该目录运行：
     python wtd_archive_diagnose.py 用户名
@@ -280,6 +280,15 @@ class MissingQuote:
 
 
 
+@dataclass
+class MissingMedium:
+    kind: str
+    url: str
+    state: str
+    json_files: set[str] = field(default_factory=set)
+    suggested_filename: str = ''
+
+
 class DiagnoseError(RuntimeError):
     pass
 
@@ -341,6 +350,115 @@ def find_best_snapshot(snapshots: dict[str, list[Snapshot]], tid: str) -> Snapsh
     rows = snapshots.get(tid, [])
     return next((s for s in rows if STAMP.fullmatch(s.timestamp)), None)
 
+
+
+def load_media_index_for_scan(core, asset_dir: Path) -> tuple[dict[str, str], str]:
+    """只读完整索引，不使用会静默丢弃坏条目的 load_media_cache。"""
+    index_path = core.media_index_path(asset_dir)
+    if not index_path.is_file():
+        return {}, '没有找到 media_index.json；媒体链接仅能标为索引无记录，不能确认本地是否下载'
+    payload = read_json(index_path)
+    if (not isinstance(payload, dict)
+            or any(not isinstance(key, str) or not isinstance(value, str)
+                   for key, value in payload.items())):
+        return {}, 'media_index.json 无法读取或结构异常；本次跳过媒体检查以免错误报告大量缺失'
+    return payload, ''
+
+
+def media_file_issue(url: str, index: dict[str, str], asset_dir: Path, media_dir: Path) -> str:
+    """基于 WTD URL -> 相对路径索引和文件真实性判断；不写任何媒体/索引。"""
+    if url not in index:
+        return '媒体索引无此 URL（无法确认是否下载）'
+    recorded = index[url]
+    if not recorded.strip():
+        return '媒体索引对应路径为空'
+    normalized = recorded.replace('\\', '/')
+    prefix = asset_dir.name + '/media/'
+    if not normalized.startswith(prefix):
+        return '媒体索引路径不符合 WTD 目录结构'
+    filename = normalized[len(prefix):]
+    if not filename or '/' in filename or filename in ('.', '..'):
+        return '媒体索引中的文件名无效'
+    media_path = media_dir / filename
+    try:
+        if not media_path.is_file():
+            return '索引有记录，但本地媒体文件不存在'
+        if media_path.stat().st_size == 0:
+            return '本地媒体文件为空（0 字节）'
+    except OSError:
+        return '本地媒体文件无法读取'
+    return ''
+
+
+def media_references_from_payload(core, payload: dict, tweet_id: str) -> list[tuple[str, str]]:
+    """与 WTD 媒体下载一致：照片、选中的视频码率、视频封面及引用媒体。"""
+    context = core.ReplyChainLookupContext(
+        use_local_json=False, use_wayback=False, allow_conversation_wayback=False)
+    # 不进行 X API/Wayback/本地回复补抓，不把媒体扫描变成归档修复。
+    _text, media_items, _reply, referenced = core.extract_tweet_content(
+        payload,
+        core.reconstruct_original_url('i', tweet_id),
+        x_bearer_token='',
+        x_api_reply_chain_depth=0,
+        reply_chain_lookup_context=context,
+        allow_reply_chain_media_lookup=False,
+    )
+    found: dict[str, str] = {}
+    for group, quoted in ((media_items, False),
+                          ([m for ref in referenced for m in getattr(ref, 'media', [])], True)):
+        for item in group:
+            kind = getattr(item, 'kind', '')
+            url = getattr(item, 'url', '')
+            poster = getattr(item, 'poster_url', '')
+            prefix = '引用' if quoted else ''
+            if kind in ('image', 'video') and isinstance(url, str) and url:
+                if core.is_twitter_media_asset_url(url):
+                    found.setdefault(url, prefix + ('视频' if kind == 'video' else '图片'))
+            if kind == 'video' and isinstance(poster, str) and poster:
+                if core.is_twitter_media_asset_url(poster):
+                    found.setdefault(poster, prefix + '视频缩略图')
+    return [(kind, url) for url, kind in found.items()]
+
+
+def scan_missing_media(core, username: str, primaries: list[Primary], asset_dir: Path):
+    """同一推文多份快照合并；只检查当前本地有效独立 JSON，不删除/修复媒体。"""
+    _html, _assets, media_dir, _json, _assets_name = core.build_output_paths(username)
+    index, warning = load_media_index_for_scan(core, asset_dir)
+    errors: list[str] = []
+    # 索引文件损坏时不把全部 URL 误判为缺失。
+    if warning and '跳过媒体检查' in warning:
+        return {}, [warning]
+    if warning:
+        errors.append(warning)
+    by_tweet: dict[str, dict[str, MissingMedium]] = defaultdict(dict)
+    for post in primaries:
+        if not isinstance(post.payload, dict):
+            errors.append(f'{post.path.name}：JSON 内容无法读取')
+            continue
+        try:
+            references = media_references_from_payload(core, post.payload, post.tid)
+        except Exception as exc:
+            # 此次快照无法判断媒体，单独提示；不伪造“无缺失”的结论。
+            errors.append(f'{post.path.name}：媒体解析失败（{type(exc).__name__}：{exc}）')
+            continue
+        for kind, url in references:
+            state = media_file_issue(url, index, asset_dir, media_dir)
+            if not state:
+                continue
+            entry = by_tweet[post.tid].get(url)
+            if entry is None:
+                # Only an existing WTD index may supply a suggested local name.
+                # Unknown mappings are left blank, never guessed from the URL.
+                recorded = index.get(url, '').replace('\\', '/')
+                prefix = asset_dir.name + '/media/'
+                local_name = recorded[len(prefix):] if recorded.startswith(prefix) else ''
+                if (not local_name or '/' in local_name or '\\' in local_name
+                        or local_name in ('.', '..')):
+                    local_name = ''
+                entry = MissingMedium(kind, url, state, suggested_filename=local_name)
+                by_tweet[post.tid][url] = entry
+            entry.json_files.add(post.path.name)
+    return {tid: list(items.values()) for tid, items in by_tweet.items()}, errors
 
 def diagnose(core, username: str):
     asset_dir, json_dir, manifest_path = resolve_paths(core, username)
@@ -501,8 +619,10 @@ def diagnose(core, username: str):
                 if callable(finder) and qid not in finder(current, 'quoted'):
                     issue.categories.add('引用关系未被 WTD 正确识别')
 
+    missing_media, media_errors = scan_missing_media(core, username, primaries, asset_dir)
     return (missing_snapshots, roots_invalid, missing_parents, missing_quotes,
-            by_tid, still_unknown, len(all_files), len(snapshots), set(globally_primary))
+            by_tid, still_unknown, len(all_files), len(snapshots), set(globally_primary),
+            missing_media, media_errors)
 
 
 def group_missing_snapshots(missing: list[Snapshot]) -> dict[str, list[Snapshot]]:
@@ -539,7 +659,7 @@ def grouped_snapshot_link_cell(tid: str, snapshots: list[Snapshot]) -> str:
 
 
 def generate_html(username: str, result) -> str:
-    missing, invalid, parents, quotes, by_tid, unknown, _, _, archived_ids = result
+    missing, invalid, parents, quotes, by_tid, unknown, _, _, archived_ids, missing_media, media_errors = result
     grouped_missing = group_missing_snapshots(missing)
     pending_groups = {tid: snaps for tid, snaps in grouped_missing.items() if tid not in archived_ids}
     archived_groups = {tid: snaps for tid, snaps in grouped_missing.items() if tid in archived_ids}
@@ -629,7 +749,46 @@ def generate_html(username: str, result) -> str:
     panel2 = table(rows2, ['已处理', '推文 ID', '链接'])
     panel3 = table(rows3, ['已处理', '缺失上级 ID', '链接', '问题情况', '受影响下级回复'])
     panel4 = table(rows4, ['已处理', '缺失引用 ID', '链接', '问题情况', '受影响推文ID', '受影响的JSON'])
-    # HTML 完全离线；保留 GitHub 最新版的勾选、折叠、样式。
+    # ⑤ 每个推文 ID 一行，逐条列出异常媒体的原始完整 URL 和来源 JSON。
+    media_rows = []
+    for tid, entries in sorted(missing_media.items(), key=lambda pair: int(pair[0])):
+        parts = []
+        for entry in sorted(entries, key=lambda item: (item.kind, item.url)):
+            link = (f'<a href="{escape(entry.url, quote=True)}" target="_blank" '
+                    f'rel="noopener noreferrer">{escape(entry.url)}</a>')
+            files = ''.join(f'<span class="json-file">{escape(name)}</span>'
+                            for name in sorted(entry.json_files))
+            # Copies a ready-to-paste media= / url= pair.  For unindexed
+            # media, the filename is unknown: leave media= blank for the user.
+            media_name = entry.suggested_filename
+            copy_button = (
+                '<button type="button" class="media-copy" '
+                f'data-media="{escape(media_name, quote=True)}" '
+                f'data-url="{escape(entry.url, quote=True)}" '
+                'title="复制 media= 和 url=，加入批量补录 TXT">复制补录条目</button>'
+            )
+            hint = ('<span class="media-copy-hint">索引未记录本地文件名，复制后请填写 media=</span>'
+                    if not media_name else '')
+            parts.append('<div class="media-entry">'
+                         f'<strong>{escape(entry.kind)}</strong> · {escape(entry.state)}'
+                         + link + copy_button + hint + files + '</div>')
+        media_rows.append(
+            f'<tr>{check_cell(tid)}<td class="id">{escape(tid)}</td>'
+            f'{link_cell(tid, find_best_snapshot(by_tid, tid))}'
+            f'<td class="media-links">{"".join(parts)}</td></tr>')
+    panel5 = table(''.join(media_rows),
+                   ['已处理', '推文 ID', '推文链接', '缺失媒体及原始链接'],
+                   '未发现媒体缺失或索引异常')
+    panel5_hint = ('<p class="media-guide">点击每条媒体旁的「复制补录条目」，将内容追加到同一个 UTF-8 TXT：'
+                   '<code>media=文件名</code>、<code>url=原始媒体URL</code>。'
+                   '索引中没有文件名的条目会复制空的 media=，需填写实际已保存的文件名。'
+                   '补录器不负责下载媒体。</p>')
+    media_warning = ''
+    if media_errors:
+        detail = ''.join('<li>' + escape(err) + '</li>' for err in media_errors)
+        media_warning = (f'<details class="scan-warning"><summary>媒体扫描注意事项（{len(media_errors)}，展开查看）'
+                         '</summary><ul>' + detail + '</ul></details>')
+    # HTML 完全离线；保留当前 (7)(2) 的勾选、折叠及四个已有分页。
     return '''<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>WTD 归档诊断 - ''' + escape(username) + '''</title>
@@ -653,8 +812,8 @@ th.check,td.check{box-sizing:border-box;width:63px;min-width:63px;max-width:63px
 .row-check{width:16px;height:16px;cursor:pointer;vertical-align:middle;margin:0}
 td.id{font-family:Consolas,monospace;white-space:nowrap;width:190px}
 td.urls{min-width:410px;max-width:670px;overflow-wrap:anywhere}
-td.urls a{display:block;white-space:normal;color:light-dark(#0755a5,#88bbff);text-decoration:none}
-td.urls a:hover{text-decoration:underline}
+td.urls a,td.media-links a{display:block;white-space:normal;color:light-dark(#0755a5,#88bbff);text-decoration:none}
+td.urls a:hover,td.media-links a:hover{text-decoration:underline}
 .snapshot-count{display:block;margin-top:3px;color:light-dark(#666,#aaa);font:11px Arial,"Microsoft YaHei",sans-serif}
 .archived-group{margin-top:18px;border-top:1px solid light-dark(#ccc,#555);padding-top:12px}
 .archived-group>summary{font-weight:600;cursor:pointer;padding:7px 9px;color:light-dark(#444,#ccc);background:light-dark(#f2f3f5,#282b30);border-radius:4px;user-select:none}
@@ -667,6 +826,18 @@ td.urls a:hover{text-decoration:underline}
 td.state{min-width:190px;width:240px}td.children{min-width:210px;font-family:Consolas,monospace;overflow-wrap:anywhere}
 td.json-files{min-width:240px;font-family:Consolas,monospace;overflow-wrap:anywhere}
 .json-file{display:block;white-space:normal}
+td.media-links{min-width:430px;max-width:850px;overflow-wrap:anywhere}
+.media-entry{padding:6px 0;border-bottom:1px dotted light-dark(#ccc,#555)}
+.media-entry:last-child{border-bottom:0}
+.media-entry>a{margin-top:3px}
+.media-copy{display:inline-block;font:inherit;font-size:11px;margin-top:5px;padding:3px 8px;border:1px solid light-dark(#aaa,#666);border-radius:4px;background:transparent;color:inherit;cursor:pointer}
+.media-copy:hover{background:light-dark(#e9eef5,#343a44)}
+.media-copy-hint{display:block;color:light-dark(#865600,#f2c276);font-size:11px;margin-top:3px}
+.media-guide{font-size:12px;line-height:1.65;margin:0 0 10px;overflow-wrap:anywhere}
+.media-guide code{font-family:Consolas,monospace}
+.scan-warning{margin-top:12px;border-top:1px solid light-dark(#ccc,#555);padding:10px 0}
+.scan-warning>summary{cursor:pointer;font-weight:600}
+.scan-warning li{padding:2px;overflow-wrap:anywhere}
 td.empty{text-align:center;color:gray;padding:14px}
 </style></head><body>
 <h1>WTD 归档诊断 · @''' + escape(username) + '''</h1>
@@ -675,14 +846,41 @@ td.empty{text-align:center;color:gray;padding:14px}
 <button role="tab" type="button" aria-selected="false" aria-controls="p2" id="t2">② 本地根推文内容无效（''' + str(len(invalid)) + '''）</button>
 <button role="tab" type="button" aria-selected="false" aria-controls="p3" id="t3">③ 上级回复链缺失（''' + str(len(parents)) + '''）</button>
 <button role="tab" type="button" aria-selected="false" aria-controls="p4" id="t4">④ 引用推文缺失（''' + str(len(quotes)) + '''）</button>
+<button role="tab" type="button" aria-selected="false" aria-controls="p5" id="t5">⑤ 缺失媒体（''' + str(len(missing_media)) + '''）</button>
 </nav>
 <section role="tabpanel" id="p1" aria-labelledby="t1"><div class="table-wrap">''' + panel1 + '''</div>''' + panel1_archived + '''</section>
 <section role="tabpanel" id="p2" aria-labelledby="t2" hidden><div class="table-wrap">''' + panel2 + '''</div></section>
 <section role="tabpanel" id="p3" aria-labelledby="t3" hidden><div class="table-wrap">''' + panel3 + '''</div></section>
 <section role="tabpanel" id="p4" aria-labelledby="t4" hidden><div class="table-wrap">''' + panel4 + '''</div></section>
+<section role="tabpanel" id="p5" aria-labelledby="t5" hidden>''' + panel5_hint + '''<div class="table-wrap">''' + panel5 + '''</div>''' + media_warning + '''</section>
 <script>
 const tabs=[...document.querySelectorAll('[role="tab"]')];
 for(const tab of tabs)tab.addEventListener('click',()=>{for(const other of tabs){const active=other===tab;other.setAttribute('aria-selected',String(active));document.getElementById(other.getAttribute('aria-controls')).hidden=!active;}});
+// 离线报告仅复制文本，不接触索引或媒体文件。
+async function copyMediaImport(button){
+  const text='media='+button.dataset.media+'\\nurl='+button.dataset.url+'\\n\\n';
+  let copied=false;
+  if(navigator.clipboard && navigator.clipboard.writeText){
+    try{await navigator.clipboard.writeText(text);copied=true;}catch(_error){}
+  }
+  if(!copied){
+    const field=document.createElement('textarea');
+    field.value=text;field.setAttribute('readonly','');
+    field.style.position='fixed';field.style.left='-9999px';
+    document.body.appendChild(field);field.select();
+    try{copied=document.execCommand('copy');}catch(_error){}
+    field.remove();
+  }
+  if(copied){
+    const old=button.textContent;button.textContent='已复制';
+    setTimeout(()=>{button.textContent=old;},1600);
+  }else{
+    alert('浏览器未允许复制，请直接复制上面的媒体 URL，并手动填写 media= 和 url=。');
+  }
+}
+for(const button of document.querySelectorAll('.media-copy')){
+  button.addEventListener('click',()=>copyMediaImport(button));
+}
 // 仅操作当前页面的 DOM，不使用 localStorage、cookie 或文件写入。
 for(const checkbox of document.querySelectorAll('.row-check')){
   checkbox.addEventListener('change',()=>{
@@ -692,7 +890,7 @@ for(const checkbox of document.querySelectorAll('.row-check')){
 </script></body></html>'''
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description='只读扫描 WTD 归档，输出四个分页的 HTML 缺失清单')
+    parser = argparse.ArgumentParser(description='只读扫描 WTD 归档，输出五个分页的 HTML 缺失清单')
     parser.add_argument('username', help='WTD 账号用户名（不带 @ 亦可）')
     parser.add_argument('--output', type=Path, help='自定义诊断 HTML 输出路径（默认用户归档目录）')
     args = parser.parse_args(argv)
@@ -721,14 +919,16 @@ def main(argv=None) -> int:
         if not out.parent.is_dir():
             raise DiagnoseError(f'报告目标目录不存在：{out.parent}')
         out.write_text(generate_html(name, result), encoding='utf-8')
-        missing, invalid, parents, quotes, _, unknown, nfiles, nsnaps, archived_ids = result
+        missing, invalid, parents, quotes, _, unknown, nfiles, nsnaps, archived_ids, media, media_errors = result
         print(f'检查完成：{nsnaps} 条快照清单记录、{nfiles} 份本地 JSON。')
         grouped_missing = group_missing_snapshots(missing)
         archived_count = sum(tid in archived_ids for tid in grouped_missing)
         print(f'① 快照未归档 {len(grouped_missing)} 条推文、{len(missing)} 份快照'
               f'（其中 {archived_count} 条 ID 已有有效本地 JSON，已在 HTML 底部折叠）；'
               f'② 根推文内容无效 {len(invalid)}；③ 缺失上级 {len(parents)}；'
-              f'④ 缺失引用 {len(quotes)}。')
+              f'④ 缺失引用 {len(quotes)}；⑤ 媒体异常推文 {len(media)}。')
+        if media_errors:
+            print(f'注意：媒体扫描有 {len(media_errors)} 项未完成或需要注意，详见 HTML 第⑤页。')
         if unknown:
             print(f'注意：{len(unknown)} 份无效 JSON 不能可靠判定是否为根推文，'
                   '为避免混入②或③，未强行分类。')
