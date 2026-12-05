@@ -50,7 +50,7 @@ python "browser_response_import.py" username "response.txt"
 只读预览
 
 --exclude-ids tweetid  
-排除指定id推文不导入独立json  
+排除指定id推文不导入独立json，支持txt  
 --restore-historical-profile  
 开启时优先向前寻找本地最接近的历史推文恢复用户信息
 
