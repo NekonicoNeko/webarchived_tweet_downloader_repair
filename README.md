@@ -109,3 +109,33 @@ python "Manual-tweet-maker.py" "manual_tweet_template.txt"
 
 python "wtd_media_quality_upgrade.py" username  
 扫描本地图片，对比高清url，本地低清图片自动质量升级，原id不可用生成诊断报告（配合媒体半自动恢复扩展使用）
+
+媒体修复流程  
+
+① 运行媒体质量升级脚本  
+   │  
+   ├── 自动升级旧地址可获取的高清图片  
+   │  
+   └── 生成「旧图床高清地址失效」HTML  
+                 │  
+② 运行 wtd_archive_diagnose  
+   │  
+   └── 生成「缺失媒体」HTML  
+                 │  
+③ Chrome 扩展读取两份报告  
+   │  
+   ├── 优先匹配缺失媒体  
+   │     └── 自动下载、按旧名称保存  
+   │  
+   └── 再匹配旧高清地址失效媒体  
+         ├── 下载现 URL 的 orig / large  
+         ├── 与已有本地图片比较  
+         └── 更高清才保存  
+                 │  
+④ 扩展生成统一 media_import.txt  
+                 │  
+⑤ 导入器一次性补录、升级媒体索引  
+   │  
+   ├── 更新所有共用旧文件的 URL  
+   ├── 重建 HTML  
+   └── 安全清理无引用旧文件  
