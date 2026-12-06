@@ -7,6 +7,8 @@
     python wtd_archive_diagnose.py 用户名 --output D:\\reports\\检查.html
 
 不访问网络，不修改任何原始归档文件；默认在用户归档目录（USERNAME_archive）生成一份 HTML，也可用 --output 指定位置。
+诊断 HTML 顶部可导出/导入离线勾选状态 JSON，同一账号的不同日期及后续版本报告可按「诊断类型 + 推文 ID」恢复。
+导入覆盖当前报告勾选；状态文件中暂时不再出现的项目也会保留，供以后报告复用。
 """
 from __future__ import annotations
 
@@ -20,6 +22,7 @@ from pathlib import Path
 import re
 import sys
 from typing import Any
+from urllib.parse import parse_qs, unquote, urlsplit
 
 ID = re.compile(r"^\d{5,25}$")
 USER = re.compile(r"^[A-Za-z0-9_]{1,15}$")
@@ -365,6 +368,22 @@ def load_media_index_for_scan(core, asset_dir: Path) -> tuple[dict[str, str], st
     return payload, ''
 
 
+def media_filename_from_url(url: str) -> str:
+    """索引缺少文件名时，从原始媒体 URL 取最后一段作补录文件名。"""
+    parts = urlsplit(url)
+    name = unquote(parts.path.rsplit('/', 1)[-1]).strip()
+    # 常见旧版 Twitter 图片链接可能带 :large、:orig 等尺寸后缀。
+    name = re.sub(r':(?:thumb|small|medium|large|orig|4096x4096)$', '', name, flags=re.I)
+    # 新版 pbs.twimg.com/media/ID?format=jpg&name=large：补回文件扩展名。
+    if name and not Path(name).suffix:
+        fmt = parse_qs(parts.query).get('format', [''])[0].lower()
+        if fmt in {'jpg', 'jpeg', 'png', 'webp', 'gif'}:
+            name += '.' + fmt
+    if not name or name in ('.', '..') or any(c in name for c in '/\\<>:"|?*'):
+        return ''
+    return name
+
+
 def media_file_issue(url: str, index: dict[str, str], asset_dir: Path, media_dir: Path) -> str:
     """基于 WTD URL -> 相对路径索引和文件真实性判断；不写任何媒体/索引。"""
     if url not in index:
@@ -447,14 +466,13 @@ def scan_missing_media(core, username: str, primaries: list[Primary], asset_dir:
                 continue
             entry = by_tweet[post.tid].get(url)
             if entry is None:
-                # Only an existing WTD index may supply a suggested local name.
-                # Unknown mappings are left blank, never guessed from the URL.
+                # 优先使用有效的索引文件名；没有时直接取 URL 末尾的媒体文件名。
                 recorded = index.get(url, '').replace('\\', '/')
                 prefix = asset_dir.name + '/media/'
                 local_name = recorded[len(prefix):] if recorded.startswith(prefix) else ''
                 if (not local_name or '/' in local_name or '\\' in local_name
                         or local_name in ('.', '..')):
-                    local_name = ''
+                    local_name = media_filename_from_url(url)
                 entry = MissingMedium(kind, url, state, suggested_filename=local_name)
                 by_tweet[post.tid][url] = entry
             entry.json_files.add(post.path.name)
@@ -664,9 +682,12 @@ def generate_html(username: str, result) -> str:
     pending_groups = {tid: snaps for tid, snaps in grouped_missing.items() if tid not in archived_ids}
     archived_groups = {tid: snaps for tid, snaps in grouped_missing.items() if tid in archived_ids}
 
-    # 与现有三个页面一致：复选标记只作用于当前 HTML 页面。
-    def check_cell(tid: str) -> str:
+    # 勾选状态稳定标识：诊断类型 + 推文 ID；不绑定报告版本、行序或快照文件名。
+    # 同一推文的不同诊断问题独立记录；第一页的普通/折叠快照共用一个类型。
+    def check_cell(tid: str, category: str) -> str:
         return (f'<td class="check"><input type="checkbox" class="row-check" '
+                f'data-check-category="{escape(category, quote=True)}" '
+                f'data-check-tid="{escape(tid, quote=True)}" '
                 f'autocomplete="off" aria-label="标记推文 {escape(tid, quote=True)} 已处理"></td>')
     def snapshot_rows(groups: dict[str, list[Snapshot]]) -> str:
         parts = []
@@ -674,13 +695,13 @@ def generate_html(username: str, result) -> str:
             count_label = (f'<span class="snapshot-count">{len(snapshots)} 份缺失快照</span>'
                            if len(snapshots) > 1 else '')
             parts.append(
-                f'<tr>{check_cell(tid)}<td class="id">{escape(tid)}{count_label}</td>'
+                f'<tr>{check_cell(tid, 'snapshots')}<td class="id">{escape(tid)}{count_label}</td>'
                 f'{grouped_snapshot_link_cell(tid, snapshots)}</tr>')
         return ''.join(parts)
     rows1 = snapshot_rows(pending_groups)
     rows1_archived = snapshot_rows(archived_groups)
     rows2 = ''.join(
-        f'<tr>{check_cell(tid)}<td class="id">{escape(tid)}</td>{link_cell(tid, snap)}</tr>'
+        f'<tr>{check_cell(tid, 'invalid-root')}<td class="id">{escape(tid)}</td>{link_cell(tid, snap)}</tr>'
         for tid, snap, path in sorted(invalid, key=lambda x: (int(x[0]), x[2].name)))
     def affected_json_cell(filenames: set[str]) -> str:
         # 列出的是真正扫描到该缺失关系的独立 JSON 文件，而非嵌入推文的 ID。
@@ -704,7 +725,7 @@ def generate_html(username: str, result) -> str:
         else:
             reason = '当前回复链已包含，但仍有错误缓存'
         rows3_parts.append(
-            f'<tr>{check_cell(missing_id)}<td class="id">{escape(missing_id)}</td>'
+            f'<tr>{check_cell(missing_id, 'missing-parent')}<td class="id">{escape(missing_id)}</td>'
             f'{link_cell(missing_id, find_best_snapshot(by_tid, missing_id))}'
             f'<td class="state">{escape(reason)}</td>'
             f'<td class="children">{escape(children)}</td></tr>')
@@ -723,7 +744,7 @@ def generate_html(username: str, result) -> str:
             reason = '本地未找到有效引用推文'
         referrers = ', '.join(sorted(issue.referrers, key=int))
         rows4_parts.append(
-            f'<tr>{check_cell(quote_id)}<td class="id">{escape(quote_id)}</td>'
+            f'<tr>{check_cell(quote_id, 'missing-quote')}<td class="id">{escape(quote_id)}</td>'
             f'{link_cell(quote_id, find_best_snapshot(by_tid, quote_id))}'
             f'<td class="state">{escape(reason)}</td>'
             f'<td class="children">{escape(referrers)}</td>'
@@ -758,8 +779,7 @@ def generate_html(username: str, result) -> str:
                     f'rel="noopener noreferrer">{escape(entry.url)}</a>')
             files = ''.join(f'<span class="json-file">{escape(name)}</span>'
                             for name in sorted(entry.json_files))
-            # Copies a ready-to-paste media= / url= pair.  For unindexed
-            # media, the filename is unknown: leave media= blank for the user.
+            # 索引有文件名则优先使用，否则使用 URL 的最后一段文件名。
             media_name = entry.suggested_filename
             copy_button = (
                 '<button type="button" class="media-copy" '
@@ -767,13 +787,11 @@ def generate_html(username: str, result) -> str:
                 f'data-url="{escape(entry.url, quote=True)}" '
                 'title="复制 media= 和 url=，加入批量补录 TXT">复制补录条目</button>'
             )
-            hint = ('<span class="media-copy-hint">索引未记录本地文件名，复制后请填写 media=</span>'
-                    if not media_name else '')
             parts.append('<div class="media-entry">'
                          f'<strong>{escape(entry.kind)}</strong> · {escape(entry.state)}'
-                         + link + copy_button + hint + files + '</div>')
+                         + link + copy_button + files + '</div>')
         media_rows.append(
-            f'<tr>{check_cell(tid)}<td class="id">{escape(tid)}</td>'
+            f'<tr>{check_cell(tid, 'missing-media')}<td class="id">{escape(tid)}</td>'
             f'{link_cell(tid, find_best_snapshot(by_tid, tid))}'
             f'<td class="media-links">{"".join(parts)}</td></tr>')
     panel5 = table(''.join(media_rows),
@@ -781,14 +799,14 @@ def generate_html(username: str, result) -> str:
                    '未发现媒体缺失或索引异常')
     panel5_hint = ('<p class="media-guide">点击每条媒体旁的「复制补录条目」，将内容追加到同一个 UTF-8 TXT：'
                    '<code>media=文件名</code>、<code>url=原始媒体URL</code>。'
-                   '索引中没有文件名的条目会复制空的 media=，需填写实际已保存的文件名。'
+                   '索引中没有文件名时自动提取媒体 URL 末尾的文件名。'
                    '补录器不负责下载媒体。</p>')
     media_warning = ''
     if media_errors:
         detail = ''.join('<li>' + escape(err) + '</li>' for err in media_errors)
         media_warning = (f'<details class="scan-warning"><summary>媒体扫描注意事项（{len(media_errors)}，展开查看）'
                          '</summary><ul>' + detail + '</ul></details>')
-    # HTML 完全离线；保留当前 (7)(2) 的勾选、折叠及四个已有分页。
+    # HTML 完全离线；只增加可携带的勾选状态导入/导出，不改五页诊断规则。
     return '''<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>WTD 归档诊断 - ''' + escape(username) + '''</title>
@@ -839,8 +857,24 @@ td.media-links{min-width:430px;max-width:850px;overflow-wrap:anywhere}
 .scan-warning>summary{cursor:pointer;font-weight:600}
 .scan-warning li{padding:2px;overflow-wrap:anywhere}
 td.empty{text-align:center;color:gray;padding:14px}
-</style></head><body>
+.check-tools{display:flex;gap:7px;align-items:center;flex-wrap:wrap;padding:7px 0 9px}
+.check-tools button{font:inherit;border:1px solid light-dark(#a9a9a9,#777);border-radius:4px;background:transparent;color:inherit;padding:5px 9px;cursor:pointer}
+.check-tools button:hover{background:light-dark(#e9eef5,#353b43)}
+.auto-check-label{display:inline-flex;gap:6px;align-items:center;font-size:12px;cursor:pointer;white-space:nowrap}
+.auto-check-label input{width:15px;height:15px;cursor:pointer;margin:0}
+.check-state-hint{font-size:11px;color:light-dark(#666,#aaa);line-height:1.5}
+.check-state-feedback{flex-basis:100%;font-size:12px;overflow-wrap:anywhere}
+.check-state-feedback.error{color:light-dark(#a30000,#ff9999)}
+</style></head><body data-report-user="''' + escape(username, quote=True) + '''">
 <h1>WTD 归档诊断 · @''' + escape(username) + '''</h1>
+<div class="check-tools" aria-label="勾选状态导入导出">
+<button type="button" id="export-check-state">导出勾选状态</button>
+<button type="button" id="import-check-state">导入勾选状态</button>
+<label class="auto-check-label" title="开启后点击本报告中的 X 原始推文链接，会同步勾选对应诊断行；不会自动勾选 Wayback 或媒体链接"><input type="checkbox" id="auto-check-x-links" autocomplete="off">点开 X 原始链接自动勾选</label>
+<input type="file" id="check-state-file" accept=".json,application/json" hidden>
+<span class="check-state-hint" id="check-state-count">当前报告已勾选 0 项</span>
+<span class="check-state-feedback" id="check-state-feedback" role="status" aria-live="polite">只保存勾选状态，不修改归档。刷新或关闭前请导出 JSON；新报告再导入。</span>
+</div>
 <nav role="tablist" aria-label="诊断类型">
 <button role="tab" type="button" aria-selected="true" aria-controls="p1" id="t1">① 快照未归档（''' + str(len(pending_groups)) + ''' 条待补 / ''' + str(len(archived_groups)) + ''' 条已归档折叠）</button>
 <button role="tab" type="button" aria-selected="false" aria-controls="p2" id="t2">② 本地根推文内容无效（''' + str(len(invalid)) + '''）</button>
@@ -875,18 +909,131 @@ async function copyMediaImport(button){
     const old=button.textContent;button.textContent='已复制';
     setTimeout(()=>{button.textContent=old;},1600);
   }else{
-    alert('浏览器未允许复制，请直接复制上面的媒体 URL，并手动填写 media= 和 url=。');
+    alert('浏览器未允许自动复制，请检查浏览器剪贴板权限。');
   }
 }
 for(const button of document.querySelectorAll('.media-copy')){
   button.addEventListener('click',()=>copyMediaImport(button));
 }
-// 仅操作当前页面的 DOM，不使用 localStorage、cookie 或文件写入。
-for(const checkbox of document.querySelectorAll('.row-check')){
-  checkbox.addEventListener('change',()=>{
-    checkbox.closest('tr').classList.toggle('is-checked',checkbox.checked);
+// 可携带勾选状态 v1：完全离线，按诊断类型+推文 ID 匹配，独立于报告版本和顺序。
+// 不使用 localStorage、cookie 或网络；只通过用户点击下载/选取 JSON 文件传递。
+const checkboxes=[...document.querySelectorAll('.row-check[data-check-category][data-check-tid]')];
+const reportUser=document.body.dataset.reportUser;
+const checkCount=document.getElementById('check-state-count');
+const checkFeedback=document.getElementById('check-state-feedback');
+const stateInput=document.getElementById('check-state-file');
+const statusFormat='wtd-archive-diagnose-checkboxes';
+const statusVersion=1;
+let checkedKeys=new Set();
+const rowKey=(checkbox)=>checkbox.dataset.checkCategory+':'+checkbox.dataset.checkTid;
+function syncCheckboxes(){
+  for(const box of checkboxes){
+    box.checked=checkedKeys.has(rowKey(box));
+    box.closest('tr').classList.toggle('is-checked',box.checked);
+  }
+  updateCheckCount();
+}
+function updateCheckCount(){
+  const visibleKeys=new Set(checkboxes.map(rowKey));
+  let shown=0;
+  for(const key of visibleKeys)if(checkedKeys.has(key))shown++;
+  const retained=checkedKeys.size-shown;
+  checkCount.textContent='当前报告已勾选 '+shown+' 项'+(retained>0?'；另保留其他报告的 '+retained+' 项':'');
+}
+function feedback(message,isError=false){
+  checkFeedback.textContent=message;
+  checkFeedback.classList.toggle('error',isError);
+}
+for(const box of checkboxes){
+  box.addEventListener('change',()=>{
+    const key=rowKey(box);
+    if(box.checked)checkedKeys.add(key);else checkedKeys.delete(key);
+    syncCheckboxes();
   });
 }
+// 可选便捷模式：打开 X 原始推文时自动把该诊断行标记为已处理。
+// 只匹配报告生成的 https://x.com/i/status/ID 原始链接，不影响 Wayback、媒体 URL、复制按钮。
+// 兼容左键/Ctrl+单击/中键打开标签页；当前开关默认关闭、不写入状态导出文件。
+const autoCheckX=document.getElementById('auto-check-x-links');
+function markOpenedOriginalLink(event){
+  if (!autoCheckX.checked) return;
+  if (event.type==='auxclick' && event.button!==1) return;
+  const anchor=event.target.closest?.('a[href]');
+  if (!anchor) return;
+  let match;
+  try {
+    const url=new URL(anchor.href,document.baseURI);
+    if (url.protocol!=='https:' || url.hostname!=='x.com') return;
+    match=url.pathname.match(new RegExp('^/i/status/([0-9]{5,25})/?$'));
+  }catch(_error){return;}
+  if (!match) return;
+  const row=anchor.closest('tr');
+  const box=row?.querySelector('.row-check[data-check-category][data-check-tid]');
+  if (!box || box.dataset.checkTid!==match[1]) return;
+  checkedKeys.add(rowKey(box));
+  syncCheckboxes();
+}
+document.addEventListener('click',markOpenedOriginalLink,true);
+document.addEventListener('auxclick',markOpenedOriginalLink,true);
+// 每次打开新报告均以空状态开始，避免浏览器自动恢复勾选而与导出内容不一致。
+// 自动勾选开关是本次报告的临时操作偏好，重新打开时默认关闭。
+autoCheckX.checked=false;
+syncCheckboxes();
+document.getElementById('export-check-state').addEventListener('click',()=>{
+  const entries=[...checkedKeys].sort().map(key=>{
+    const pos=key.lastIndexOf(':');
+    return {category:key.slice(0,pos),tweet_id:key.slice(pos+1)};
+  });
+  const data={format:statusFormat,version:statusVersion,username:reportUser,
+    exported_at:new Date().toISOString(),checked:entries};
+  const blob=new Blob([JSON.stringify(data,null,2)+'\\n'],{type:'application/json;charset=utf-8'});
+  const url=URL.createObjectURL(blob);
+  const link=document.createElement('a');
+  link.href=url;
+  link.download='WTD诊断勾选_'+reportUser+'_'+new Date().toISOString().slice(0,10)+'.json';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),1500);
+  feedback('已导出 '+entries.length+' 项勾选状态（包括当前报告暂未出现的记录）。');
+});
+document.getElementById('import-check-state').addEventListener('click',()=>{
+  stateInput.value='';
+  stateInput.click();
+});
+stateInput.addEventListener('change',async()=>{
+  const file=stateInput.files&&stateInput.files[0];
+  if(!file)return;
+  try{
+    if(file.size>10*1024*1024)throw new Error('文件超过 10MB，拒绝导入');
+    const payload=JSON.parse(await file.text());
+    if(!payload||payload.format!==statusFormat||payload.version!==statusVersion||!Array.isArray(payload.checked)){
+      throw new Error('不是受支持的 WTD 勾选状态 JSON（格式版本应为 1）');
+    }
+    if(typeof payload.username!=='string'||payload.username.toLowerCase()!==reportUser.toLowerCase()){
+      throw new Error('目标账号不一致：文件属于 @'+String(payload.username||'未知')+'，当前报告属于 @'+reportUser);
+    }
+    if(payload.checked.length>100000)throw new Error('勾选状态条目数量超出限制');
+    const next=new Set();
+    for(const item of payload.checked){
+      if(!item||typeof item.category!=='string'||typeof item.tweet_id!=='string'||
+         !/^[a-z][a-z0-9-]{0,63}$/.test(item.category)||!/^[0-9]{5,25}$/.test(item.tweet_id)){
+        throw new Error('文件包含无效的诊断类型或推文 ID，已拒绝导入');
+      }
+      next.add(item.category+':'+item.tweet_id);
+    }
+    // 仅全部校验通过后替换，失败时现有勾选完全不变。
+    checkedKeys=next;
+    syncCheckboxes();
+    const visibleKeys=new Set(checkboxes.map(rowKey));
+    let matched=0;
+    for(const key of checkedKeys)if(visibleKeys.has(key))matched++;
+    feedback('导入成功：共 '+checkedKeys.size+' 项，当前报告匹配 '+matched+' 项；其余 '+
+      (checkedKeys.size-matched)+' 项保留供其他版本报告使用。已用导入文件的状态覆盖当前勾选。');
+  }catch(error){
+    feedback('导入失败：'+(error&&error.message?error.message:String(error))+'；原有勾选未改变。',true);
+  }
+});
 </script></body></html>'''
 
 def main(argv=None) -> int:
