@@ -31,8 +31,10 @@ reply from the target. Such answered replies stay as reply-chain context.
 Preserve actual authors, parent IDs and all other descendant branches.
 Where a verified target-authored root is captured, also include replies with the
 same conversation_id even if an intermediate parent was not loaded in the input.
-When no target-authored tweet was captured, trust only verified root snapshots
-already present in this target's local WTD archive. No other archive is read.
+When no target-authored tweet was captured, verified local target-authored
+roots OR replies may anchor their actual descendants: the local primary tweet
+ID, numeric author identity and conversation ID must match the Response edge.
+No other archive is read; local content is not modified by anchor verification.
 Unrelated conversations and embedded quote cards are never bulk-imported.
 This script cannot discover replies absent from the supplied network Responses.
 Original response files are neither changed nor removed.
@@ -80,7 +82,8 @@ import tempfile
 from typing import Any
 
 USER_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
-ID_RE = re.compile(r"^\d{5,25}$")
+ID_RE = re.compile(r"^\d{5,25}$")  # Tweet / conversation / media IDs only.
+USER_ID_RE = re.compile(r"^\d{1,25}$")  # Early Twitter accounts may have 1-4 digit IDs.
 FILE_SUFFIXES = {'.json', '.txt'}
 
 
@@ -103,6 +106,12 @@ def sequence(value: Any) -> list:
 def valid_id(value: Any) -> str:
     value = string(value).strip()
     return value if ID_RE.fullmatch(value) else ''
+
+
+def valid_user_id(value: Any) -> str:
+    """Validate numeric user IDs independently of modern tweet Snowflake IDs."""
+    value = string(value).strip()
+    return value if USER_ID_RE.fullmatch(value) and int(value) > 0 else ''
 
 
 def parse_excluded_ids(groups: list[list[str]] | None) -> set[str]:
@@ -162,7 +171,7 @@ def user_result(tweet: dict) -> dict:
 def user_id(tweet: dict) -> str:
     legacy = obj(tweet.get('legacy'))
     profile = user_result(tweet)
-    return valid_id(legacy.get('user_id_str') or profile.get('rest_id'))
+    return valid_user_id(legacy.get('user_id_str') or profile.get('rest_id'))
 
 
 def user_name(tweet: dict) -> str:
@@ -179,8 +188,8 @@ def author_integrity_issue(tweet: dict) -> str:
         return 'x-web fields conflict: ' + '; '.join(tweet['_xweb_import_errors'])
     legacy = obj(tweet.get('legacy'))
     profile = user_result(tweet)
-    legacy_user = valid_id(legacy.get('user_id_str'))
-    profile_user = valid_id(profile.get('rest_id'))
+    legacy_user = valid_user_id(legacy.get('user_id_str'))
+    profile_user = valid_user_id(profile.get('rest_id'))
     raw_user = string(legacy.get('user_id_str')).strip()
     raw_profile = string(profile.get('rest_id')).strip()
     raw_tweet_id = string(legacy.get('id_str')).strip()
@@ -215,6 +224,25 @@ def tweet_signature(tweet: dict) -> tuple:
             tuple(string(obj(m).get('media_key')) for m in media))
 
 
+def _signature_conflict_details(old: dict, new: dict) -> str:
+    """Explain differing fields without dumping potentially private tweet text.
+
+    This is diagnostics only; do not weaken duplicate identity validation.
+    """
+    labels = ('作者 ID', '发布时间', '正文', '长文正文', '会话 ID',
+              '上级推文 ID', '上级作者 ID', '引用推文 ID', '媒体 ID 列表')
+    old_sig, new_sig = tweet_signature(old), tweet_signature(new)
+    parts = []
+    for label, left, right in zip(labels, old_sig, new_sig):
+        if left == right:
+            continue
+        if label in ('正文', '长文正文'):
+            parts.append(f'{label}不同（文本长度 {len(left)} / {len(right)}）')
+        else:
+            parts.append(f'{label}不同（先前={left!r}；当前={right!r}）')
+    return '；'.join(parts) if parts else '签名不同，但未能确定字段'
+
+
 def reply_integrity_issue(tweet: dict, all_posts: dict[str, dict]) -> str:
     """Check known graph edges; missing parents are handled as incomplete, not invented."""
     tid = tweet_id(tweet)
@@ -236,7 +264,7 @@ def reply_integrity_issue(tweet: dict, all_posts: dict[str, dict]) -> str:
     if parent_id and conv_id == tid:
         return 'reply points to itself as conversation root'
     parent_author_raw = string(legacy.get('in_reply_to_user_id_str')).strip()
-    parent_author_id = valid_id(parent_author_raw)
+    parent_author_id = valid_user_id(parent_author_raw)
     if parent_author_raw and not parent_author_id:
         return 'malformed in_reply_to_user_id_str'
     seen = {tid}
@@ -253,7 +281,7 @@ def reply_integrity_issue(tweet: dict, all_posts: dict[str, dict]) -> str:
         if parent is None:
             return ''  # Uncaptured ancestor is not proof of a bad relationship.
         parent_legacy = obj(parent.get('legacy'))
-        expected_author = valid_id(l.get('in_reply_to_user_id_str'))
+        expected_author = valid_user_id(l.get('in_reply_to_user_id_str'))
         if expected_author and expected_author != user_id(parent):
             return f'parent author ID mismatch for {parent_id}'
         child_conv = valid_id(l.get('conversation_id_str'))
@@ -401,10 +429,10 @@ def normalize_xweb_tweet(tweet: dict, _depth: int = 0) -> dict:
         elif not old_parent:
             legacy['in_reply_to_status_id_str'] = parent_id
     raw_parent_author = obj(result.get('reply_to_user_results')).get('rest_id')
-    parent_author = _xweb_id_field(raw_parent_author)
+    parent_author = valid_user_id(raw_parent_author)
     if raw_parent_author is not None and not parent_author:
         errors.append('reply_to_user_results.rest_id is invalid')
-    old_parent_author = _xweb_id_field(legacy.get('in_reply_to_user_id_str'))
+    old_parent_author = valid_user_id(legacy.get('in_reply_to_user_id_str'))
     if parent_author:
         if old_parent_author and old_parent_author != parent_author:
             errors.append('reply parent author ID conflict')
@@ -542,6 +570,7 @@ def iter_timeline_results(node: Any):
 def choose_conversation_posts(
     mains: dict[str, dict], target: str, confirmed_user_id: str,
     local_roots: dict[str, str] | None = None,
+    local_reply_anchors: dict[str, str] | None = None,
 ) -> tuple[dict[str, dict], dict[str, str], Counter]:
     """Mirror precision mode 2's independent descendant snapshots, offline.
 
@@ -551,8 +580,10 @@ def choose_conversation_posts(
     present, a missing intermediate parent does not hide later replies: accept
     the tweet's explicit conversation root while retaining its missing parent ID.
 
-    A validated local root may be the starting point when the root has been
-    deleted from X and only other authors' replies appear in the Responses.
+    A validated local target-authored root or ordinary reply may be a starting
+    point even when the target's tweet is absent from the Responses. A local
+    reply anchor carries its validated conversation ID; only captured tweets
+    explicitly replying to that anchor in the SAME conversation can follow it.
     A reference or @mention of the target elsewhere is never sufficient.
     Quoted status cards are not independent conversation entries.
     """
@@ -576,14 +607,19 @@ def choose_conversation_posts(
 
     selected: dict[str, dict] = {tid: mains[tid] for tid in seeds}
     roles: dict[str, str] = {tid: 'target_author' for tid in seeds}
-    # Local roots can be absent from the Responses. Their ID itself is the
-    # conversation ID; start a traversal from them without inventing a node.
-    todo = deque(sorted(seeds | set(local_roots or {}), key=int))
+    # Verified local roots and replies can be absent from the Responses.
+    # Root IDs are their own conversation ID, while a local *reply* can be
+    # anchored only with its independently verified conversation ID.
+    local_reply_anchors = local_reply_anchors or {}
+    local_start_ids = set(local_roots or {}) | set(local_reply_anchors)
+    todo = deque(sorted(seeds | local_start_ids, key=int))
     while todo:
         parent_id = todo.popleft()
         parent = mains.get(parent_id)
         parent_conversation = (valid_id(obj(parent.get('legacy')).get('conversation_id_str'))
-                               if parent is not None else parent_id if parent_id in (local_roots or {}) else '')
+                               if parent is not None else
+                               parent_id if parent_id in (local_roots or {}) else
+                               local_reply_anchors.get(parent_id, ''))
         for tid in children.get(parent_id, []):
             if tid in selected:
                 continue
@@ -592,6 +628,13 @@ def choose_conversation_posts(
             # Do not select across contradictory or unknown conversation roots.
             if not parent_conversation or child_conversation != parent_conversation:
                 continue
+            # A local target-authored parent is evidence only when the child's
+            # explicit parent-author ID does not contradict the verified local
+            # author's numeric identity. Mentions/usernames are never evidence.
+            if parent_id in local_reply_anchors:
+                claimed_author = valid_user_id(obj(child.get('legacy')).get('in_reply_to_user_id_str'))
+                if claimed_author and claimed_author != confirmed_user_id:
+                    continue
             selected[tid] = child
             roles[tid] = 'descendant_reply'
             todo.append(tid)
@@ -634,7 +677,7 @@ def classify_context_only_foreign_replies(core, selected: dict[str, dict],
     """
     embedded_in_target: set[str] = set()
     for tid, payload, _ts, url, _dest, *_ in candidates:
-        if valid_id(obj(payload.get('data')).get('author_id')) != target_author_id:
+        if valid_user_id(obj(payload.get('data')).get('author_id')) != target_author_id:
             continue
         if valid_id(obj(payload.get('data')).get('id')) != tid:
             continue
@@ -651,7 +694,7 @@ def classify_context_only_foreign_replies(core, selected: dict[str, dict],
         primary = core.find_primary_tweet_node(payload, url)
         if not isinstance(primary, dict):
             continue
-        if valid_id(core._extract_metadata_from_node(primary).get('author_id')) != target_author_id:
+        if valid_user_id(core._extract_metadata_from_node(primary).get('author_id')) != target_author_id:
             continue
         embedded_in_target.update(_reply_stage_real_ancestor_ids(core, payload, url))
 
@@ -661,6 +704,194 @@ def classify_context_only_foreign_replies(core, selected: dict[str, dict],
            if tid in embedded_in_target and tid in selected
            and user_id(selected[tid]) != target_author_id}
     return ids, {tid: '已完整嵌入目标账号回复链' for tid in ids}
+
+
+# --- Read-only archive accounting: locally saved body vs planned new embedding ---
+def _report_embedded_body_ids(core, payload: dict, original_url: str,
+                              relevant_ids: set[str]) -> set[str]:
+    """Real embedded tweet content (includes + verified reply-chain cache).
+
+    A referenced_tweets ID, conversation_id, tombstone or user mention does NOT
+    demonstrate that a complete embedded body exists.
+    """
+    found: set[str] = set()
+    for item in sequence(obj(payload.get('includes')).get('tweets')):
+        node = obj(item)
+        tid = valid_id(node.get('id'))
+        if tid not in relevant_ids or not valid_user_id(node.get('author_id')):
+            continue
+        if not string(node.get('created_at')).strip():
+            continue
+        has_text = isinstance(node.get('text'), str) and bool(node['text'].strip())
+        has_media = bool(sequence(obj(node.get('attachments')).get('media_keys')))
+        if has_text or has_media:
+            found.add(tid)
+    # The reply-chain cache may contain a real grandparent that is absent from
+    # includes.tweets. Only count bodies on this primary's verified ancestry.
+    found.update(_reply_stage_real_ancestor_ids(core, payload, original_url) & relevant_ids)
+    return found
+
+
+def _report_add_conversation_node(core, node: dict,
+                                   edges: dict[str, set[str]],
+                                   target_seeds: set[str], target_author_id: str,
+                                   *, response: bool = False) -> None:
+    """Build undirected reply/conversation membership; not an import selector.
+
+    Edges represent explicit reply IDs or a shared conversation root, NEVER
+    usernames, mentions, quoted cards or local filename coincidences.
+    """
+    if not isinstance(node, dict):
+        return
+    if response:
+        legacy = obj(node.get('legacy'))
+        tid = tweet_id(node)
+        author = user_id(node)
+        parent = valid_id(legacy.get('in_reply_to_status_id_str'))
+        root = valid_id(legacy.get('conversation_id_str'))
+    else:
+        try:
+            meta = obj(core._extract_metadata_from_node(node))
+        except Exception:
+            return
+        tid = valid_id(meta.get('tweet_id') or node.get('id'))
+        author = valid_user_id(meta.get('author_id') or node.get('author_id'))
+        parent = valid_id(meta.get('in_reply_to_status_id') or node.get('in_reply_to_status_id'))
+        if not parent:
+            try:
+                parents = core._get_referenced_tweet_ids(node, 'replied_to')
+            except Exception:
+                parents = []
+            parent = valid_id(parents[0]) if parents else ''
+        root = valid_id(meta.get('conversation_id') or node.get('conversation_id'))
+    if not tid:
+        return
+    edges.setdefault(tid, set())
+    if author == target_author_id:
+        target_seeds.add(tid)
+    for relation in (parent, root):
+        if relation and relation != tid:
+            edges[tid].add(relation)
+            edges.setdefault(relation, set()).add(tid)
+
+
+def _report_conversation_membership(edges: dict[str, set[str]],
+                                     target_seeds: set[str]) -> set[str]:
+    """All nodes in conversation components with any proven target author."""
+    seen = set(target_seeds)
+    pending = deque(target_seeds)
+    while pending:
+        node = pending.popleft()
+        for other in edges.get(node, ()):
+            if other not in seen:
+                seen.add(other)
+                pending.append(other)
+    return seen
+
+
+def _report_local_archive_state(core, existing: dict[str, Path],
+                                 timeline_ids: set[str],
+                                 edges: dict[str, set[str]],
+                                 target_seeds: set[str], target_author_id: str,
+                                 ) -> set[str]:
+    """Inspect the real local JSON contents, not only primary filenames.
+
+    Embedded-only tweets count as locally present even when there has NEVER
+    been a standalone JSON for them. Any content already in a local reply cache
+    counts as local content as well. Never write files here.
+    """
+    local_embedded: set[str] = set()
+    # 'existing' already comes from primary JSON content, not a stale manifest.
+    # Use its proven primary ID rather than requiring a filename pattern here;
+    # valid WTD primary JSON can be indexed even with a nonstandard filename.
+    for primary_id, path in sorted(existing.items()):
+        payload = core.load_snapshot_json(path)
+        if not isinstance(payload, dict):
+            continue
+        url = core.reconstruct_original_url('i', primary_id)
+        primary = core.find_primary_tweet_node(payload, url)
+        if not isinstance(primary, dict):
+            continue
+        metadata = obj(core._extract_metadata_from_node(primary))
+        if valid_id(metadata.get('tweet_id')) != primary_id:
+            continue
+        local_embedded.update(_report_embedded_body_ids(core, payload, url, timeline_ids))
+        nodes = [primary] + [obj(n) for n in sequence(obj(payload.get('includes')).get('tweets'))]
+        for node in nodes:
+            _report_add_conversation_node(core, node, edges, target_seeds, target_author_id)
+        # Cached ancestry can carry nodes not duplicated in includes.tweets.
+        caches = obj(obj(payload.get('_pale_fire')).get('x_api_reply_chains'))
+        for cache in caches.values():
+            for post in sequence(obj(cache).get('posts')):
+                item = obj(post)
+                tid = valid_id(item.get('id'))
+                source = obj(item.get('payload'))
+                if tid and source:
+                    cached = core.find_tweet_node_by_id(source, tid)
+                    if isinstance(cached, dict):
+                        _report_add_conversation_node(
+                            core, cached, edges, target_seeds, target_author_id)
+    return local_embedded
+
+
+def _report_new_embedded_ids(core, candidates: list,
+                             pending_old_updates: dict,
+                             timeline_ids: set[str]) -> set[str]:
+    """Bodies actually prepared for NEW placement, not already saved bodies."""
+    prepared: set[str] = set()
+    for _tid, payload, _ts, url, *_ in candidates:
+        prepared.update(_report_embedded_body_ids(core, payload, url, timeline_ids))
+    for path, (_before_bytes, revised) in pending_old_updates.items():
+        identity = _primary_reply_identity(core, revised, path)
+        if not identity:
+            continue
+        original = core.load_snapshot_json(path)
+        if not isinstance(original, dict):
+            continue
+        url = identity[3]
+        old = _report_embedded_body_ids(core, original, url, timeline_ids)
+        new = _report_embedded_body_ids(core, revised, url, timeline_ids)
+        prepared.update(new - old)
+    return prepared
+
+
+def _report_timeline_roles(discovered_ids: set[str], *,
+                           excluded: set[str], prepared_independent: set[str],
+                           local_independent: set[str], new_embedded: set[str],
+                           local_embedded: set[str], failed: set[str],
+                           target_conversation_ids: set[str],
+                           referenced_locally: set[str], selected: set[str]
+                           ) -> dict[str, set[str]]:
+    """Mutually exclusive outcomes based on saved content / planned writes.
+
+    New independent > already independent > NEW embedding > already embedded.
+    A locally embedded-only body is 'existing' when there is no new placement.
+    If target participates anywhere in a reconstructed conversation component,
+    an otherwise unsaved node is NEVER marked 'unrelated': report it as an
+    exceptional unarchived related tweet instead of inventing saved content.
+    """
+    pending = set(discovered_ids)
+    result: dict[str, set[str]] = {}
+
+    def assign(key: str, ids: set[str]) -> None:
+        result[key] = pending & ids
+        pending.difference_update(result[key])
+
+    assign('excluded', excluded)
+    assign('new', prepared_independent)
+    assign('existing', local_independent)
+    assign('context', new_embedded)
+    assign('existing_embedded', local_embedded)
+    # A malformed *incoming* Response cannot erase a body already archived.
+    # Report it as failed only if no valid local or prepared body exists.
+    assign('failed', failed)
+    # Kept separate internally, but shown under the same 本地已有 counter.
+    result['existing'] |= result.pop('existing_embedded')
+    # A reference alone is not a saved body, yet is relevant to the current
+    # archive when one of its local primary tweets uses it.
+    assign('other', target_conversation_ids | referenced_locally | selected)
+    assign('unrelated', pending)
+    return result
 
 
 def find_local_context_source_ids(core, json_dir: Path, graph_posts: dict[str, dict],
@@ -751,7 +982,7 @@ def read_responses(paths: list[Path], *,
             issue = author_integrity_issue(tweet)
             if not tid or issue:
                 stats['invalid_author'] += 1
-                errors.append({'kind': 'input', 'sources': [str(path)], 'reason': '推文 ' + (tid or '未知ID') + ' 校验失败，已跳过'})
+                errors.append({'kind': 'input', 'sources': [str(path)], 'reason': '推文 ' + (tid or '未知ID') + ' 校验失败：' + (issue or '缺少有效推文 ID') + '；已跳过'})
                 continue
             count_here += 1
             if username_observations is not None:
@@ -762,7 +993,7 @@ def read_responses(paths: list[Path], *,
             old = primary.get(tid)
             if old is not None:
                 if tweet_signature(old) != tweet_signature(tweet):
-                    errors.append({'kind': 'input', 'sources': sorted(sources.get(tid, [])), 'reason': '推文 ' + tid + ' 在多份响应中关系冲突，未导入'})
+                    errors.append({'kind': 'input', 'sources': sorted(sources.get(tid, [])), 'reason': '推文 ' + tid + ' 在多份响应中内容/关系不一致：' + _signature_conflict_details(old, tweet) + '；未导入'})
                     conflicted.add(tid)
                     del primary[tid]
                 continue
@@ -953,7 +1184,7 @@ def convert_tweet(tweet: dict) -> tuple[dict, list[dict]]:
     refs = []
     if parent:
         refs.append({'type': 'replied_to', 'id': parent})
-        parent_author = valid_id(legacy.get('in_reply_to_user_id_str'))
+        parent_author = valid_user_id(legacy.get('in_reply_to_user_id_str'))
         if parent_author:
             out['in_reply_to_user_id'] = parent_author
     if quoted:
@@ -1093,13 +1324,13 @@ def build_payload(main: dict, all_posts: dict[str, dict], core=None, archive_use
         manual_user = main.get('_manual_author_profile')
         if manual_user is not None:
             if (not isinstance(manual_user, dict)
-                    or valid_id(manual_user.get('id')) != user_id(main)
+                    or valid_user_id(manual_user.get('id')) != user_id(main)
                     or not string(manual_user.get('username')).strip()):
                 raise ImportErrorSafe('手工推文提供的作者资料与已验证作者 ID 不符')
             author_id = user_id(main)
             replaced = False
             for index, existing_user in enumerate(payload['includes']['users']):
-                if valid_id(obj(existing_user).get('id')) == author_id:
+                if valid_user_id(obj(existing_user).get('id')) == author_id:
                     payload['includes']['users'][index] = deepcopy(manual_user)
                     replaced = True
                     break
@@ -1160,13 +1391,13 @@ def _v2_context_from_payload(payload: dict, required_id: str) -> tuple[dict, lis
         node = obj(item)
         if valid_id(node.get('id')) != required_id:
             continue
-        uid = valid_id(node.get('author_id'))
+        uid = valid_user_id(node.get('author_id'))
         if not uid or not string(node.get('created_at')).strip():
             continue
         if not string(node.get('text') or obj(node.get('note_tweet')).get('text')).strip() and not sequence(obj(node.get('attachments')).get('media_keys')):
             continue
         users = [obj(u) for u in sequence(obj(payload.get('includes')).get('users'))
-                 if valid_id(obj(u).get('id')) == uid and string(obj(u).get('username')).strip()]
+                 if valid_user_id(obj(u).get('id')) == uid and string(obj(u).get('username')).strip()]
         if not users:
             continue
         keys = set(string(k) for k in sequence(obj(node.get('attachments')).get('media_keys')))
@@ -1304,7 +1535,7 @@ def enrich_reply_context(payload: dict, graph_posts: dict[str, dict],
     if not all(isinstance(x, list) for x in (tweets, users, media)):
         return 0, ''
     included = {valid_id(obj(n).get('id')): n for n in tweets if valid_id(obj(n).get('id'))}
-    user_ids = {valid_id(obj(u).get('id')) for u in users}
+    user_ids = {valid_user_id(obj(u).get('id')) for u in users}
     media_keys = {string(obj(m).get('media_key')) for m in media}
     chain: list[dict] = []
     current = primary
@@ -1346,8 +1577,8 @@ def enrich_reply_context(payload: dict, graph_posts: dict[str, dict],
         if valid_id(parent.get('id')) != parent_id:
             gap = parent_id
             break
-        expected_user = valid_id(current.get('in_reply_to_user_id'))
-        actual_user = valid_id(parent.get('author_id'))
+        expected_user = valid_user_id(current.get('in_reply_to_user_id'))
+        actual_user = valid_user_id(parent.get('author_id'))
         if expected_user and expected_user != actual_user:
             gap = parent_id
             break
@@ -1363,7 +1594,7 @@ def enrich_reply_context(payload: dict, graph_posts: dict[str, dict],
             if source_report is not None and ancestor_source:
                 source_report.setdefault(ancestor_source, set()).add(parent_id)
         for u in people:
-            uid = valid_id(obj(u).get('id'))
+            uid = valid_user_id(obj(u).get('id'))
             if uid and uid not in user_ids:
                 users.append(deepcopy(u))
                 user_ids.add(uid)
@@ -1401,7 +1632,7 @@ def _graph_quote_components(core, graph_posts: dict[str, dict], qid: str):
     try:
         node, media = convert_tweet(captured)
         author = convert_user(captured)
-        if valid_id(node.get('id')) != qid or not valid_id(node.get('author_id')):
+        if valid_id(node.get('id')) != qid or not valid_user_id(node.get('author_id')):
             return None
         payload = {'data': node, 'includes': {'users': [author], 'media': media}}
         return core._wtdq_source_components(core, payload, qid)
@@ -1687,8 +1918,8 @@ def _append_verified_reply_sources(core, payload: dict, url: str,
             if valid_id(core._extract_metadata_from_node(parent).get('tweet_id')) != pid:
                 break
             pmeta = core._extract_metadata_from_node(parent)
-            expected_author = valid_id(meta.get('in_reply_to_user_id'))
-            actual_author = valid_id(pmeta.get('author_id'))
+            expected_author = valid_user_id(meta.get('in_reply_to_user_id'))
+            actual_author = valid_user_id(pmeta.get('author_id'))
             convo = valid_id(meta.get('conversation_id'))
             parent_convo = valid_id(pmeta.get('conversation_id'))
             if ((expected_author and actual_author != expected_author) or
@@ -1698,8 +1929,8 @@ def _append_verified_reply_sources(core, payload: dict, url: str,
             by_id[pid] = parent
         else:
             pmeta = core._extract_metadata_from_node(parent)
-            expected_author = valid_id(meta.get('in_reply_to_user_id'))
-            actual_author = valid_id(pmeta.get('author_id'))
+            expected_author = valid_user_id(meta.get('in_reply_to_user_id'))
+            actual_author = valid_user_id(pmeta.get('author_id'))
             convo = valid_id(meta.get('conversation_id'))
             parent_convo = valid_id(pmeta.get('conversation_id'))
             if ((expected_author and actual_author != expected_author) or
@@ -1806,14 +2037,14 @@ def _local_primary_author(core, payload: dict, tweet_node: dict) -> tuple[str, d
     """Identify the *primary* author's profile by numeric ID; ignore mentions."""
     legacy = obj(tweet_node.get('legacy'))
     user_result_node = obj(obj(obj(tweet_node.get('core')).get('user_results')).get('result'))
-    uid = valid_id(tweet_node.get('author_id') or tweet_node.get('user_id_str')
+    uid = valid_user_id(tweet_node.get('author_id') or tweet_node.get('user_id_str')
                    or legacy.get('user_id_str') or user_result_node.get('rest_id')
                    or obj(tweet_node.get('user')).get('id_str'))
     if not uid:
         return '', {}
     for candidate in sequence(obj(payload.get('includes')).get('users')):
         candidate = obj(candidate)
-        if valid_id(candidate.get('id') or candidate.get('id_str')) == uid:
+        if valid_user_id(candidate.get('id') or candidate.get('id_str')) == uid:
             name = string(candidate.get('username') or candidate.get('screen_name')).strip()
             if name:
                 p = deepcopy(candidate)
@@ -1935,7 +2166,7 @@ def restore_target_profiles(payload: dict, target_id: str,
             old = history.historical(target_id, published)
             if old:
                 for user in sequence(inc.get('users')):
-                    if not isinstance(user, dict) or valid_id(user.get('id')) != target_id:
+                    if not isinstance(user, dict) or valid_user_id(user.get('id')) != target_id:
                         continue
                     # Replace the ENTIRE profile from one historical sample.
                     # Removing Response-only keys is essential: field-by-field
@@ -1977,17 +2208,18 @@ def print_historical_profile_report(field_changes: list[int], *, scan: bool = Fa
 
 def payload_primary_username(snapshot: dict, fallback: str) -> str:
     primary = obj(snapshot.get('data'))
-    author_id = valid_id(primary.get('author_id'))
+    author_id = valid_user_id(primary.get('author_id'))
     for u in sequence(obj(snapshot.get('includes')).get('users')):
-        if valid_id(obj(u).get('id')) == author_id:
+        if valid_user_id(obj(u).get('id')) == author_id:
             name = string(obj(u).get('username')).strip()
             if name:
                 return name
     return fallback or 'i'
 
 
-def _local_root_author(core, path: Path, root_id: str) -> tuple[str, str, str]:
-    """Independently verify a local WTD root snapshot's ID and author identity.
+def _local_root_author(core, path: Path, root_id: str, *,
+                       accept_reply: bool = False) -> tuple[str, str, str]:
+    """Independently verify a local WTD primary snapshot's ID and author identity.
 
     A manifest entry or original URL is not enough to authorize importing other
     people's replies. Require a real JSON file with an extractable primary post
@@ -2003,17 +2235,24 @@ def _local_root_author(core, path: Path, root_id: str) -> tuple[str, str, str]:
     metadata = core._extract_metadata_from_node(node)
     if valid_id(metadata.get('tweet_id')) != root_id:
         return '', '', 'primary tweet ID does not match filename'
-    if valid_id(metadata.get('in_reply_to_status_id')):
-        return '', '', 'local snapshot is itself a reply, not a root'
+    parent_id = valid_id(metadata.get('in_reply_to_status_id'))
     conv_raw = string(metadata.get('conversation_id')).strip()
-    if conv_raw and conv_raw != root_id:
-        return '', '', 'local root has a different conversation_id'
+    if accept_reply:
+        if not parent_id:
+            return '', '', 'local snapshot is not an ordinary reply'
+        if not valid_id(conv_raw) or conv_raw == root_id:
+            return '', '', 'local reply has no valid distinct conversation_id'
+    else:
+        if parent_id:
+            return '', '', 'local snapshot is itself a reply, not a root'
+        if conv_raw and conv_raw != root_id:
+            return '', '', 'local root has a different conversation_id'
     if metadata.get('is_repost') == 'true':
         return '', '', 'local snapshot represents a repost'
 
     legacy = obj(node.get('legacy'))
     profile = obj(obj(obj(node.get('core')).get('user_results')).get('result'))
-    primary_id = valid_id(node.get('author_id') or legacy.get('user_id_str')
+    primary_id = valid_user_id(node.get('author_id') or legacy.get('user_id_str')
                           or profile.get('rest_id') or obj(node.get('user')).get('id_str'))
     if not primary_id:
         return '', '', 'local root has no reliable author ID'
@@ -2022,14 +2261,14 @@ def _local_root_author(core, path: Path, root_id: str) -> tuple[str, str, str]:
     usernames = set()
     for user in sequence(obj(payload.get('includes')).get('users')):
         user = obj(user)
-        if valid_id(user.get('id') or user.get('id_str')) == primary_id:
+        if valid_user_id(user.get('id') or user.get('id_str')) == primary_id:
             name = string(user.get('username') or user.get('screen_name')).strip()
             if name:
                 usernames.add(name.casefold())
     # Legacy/GraphQL root author: only accept a user embedded in this *root*
     # node, and cross-check its numeric identity where supplied.
     if profile:
-        p_id = valid_id(profile.get('rest_id'))
+        p_id = valid_user_id(profile.get('rest_id'))
         if p_id and p_id != primary_id:
             return '', '', 'embedded root profile author ID mismatch'
         name = string(obj(profile.get('core')).get('screen_name') or
@@ -2038,7 +2277,7 @@ def _local_root_author(core, path: Path, root_id: str) -> tuple[str, str, str]:
             usernames.add(name.casefold())
     embedded_user = obj(node.get('user'))
     if embedded_user:
-        u_id = valid_id(embedded_user.get('id_str') or embedded_user.get('rest_id'))
+        u_id = valid_user_id(embedded_user.get('id_str') or embedded_user.get('rest_id'))
         if u_id and u_id != primary_id:
             return '', '', 'embedded root author ID mismatch'
         name = string(embedded_user.get('screen_name')).strip()
@@ -2089,6 +2328,52 @@ def verify_local_roots(core, mains: dict[str, dict], existing: dict[str, Path],
         raise ImportErrorSafe('Verified local roots claim different author IDs for '
                               f'@{target}; refusing ambiguous archive identity')
     return verified, failed
+
+
+def verify_local_reply_anchors(core, mains: dict[str, dict],
+                               existing: dict[str, Path], target_author_id: str,
+                               excluded_ids: set[str] | None = None) -> dict[str, str]:
+    """Verify locally saved TARGET replies referenced as parents by Responses.
+
+    Only a real, indexed independent WTD primary JSON can authorize admitting
+    other authors' descendants. Check the exact primary tweet ID, numeric
+    author and author profile, ordinary-reply status and conversation ID.
+    Never let a mention, quoted card, shared conversation ID, stale manifest,
+    foreign local reply, or excluded tweet act as an anchor. Read-only.
+    """
+    excluded = excluded_ids or set()
+    needed = {
+        valid_id(obj(tweet.get('legacy')).get('in_reply_to_status_id_str'))
+        for tweet in mains.values()
+    } - set(mains) - excluded
+    anchors: dict[str, str] = {}
+    for parent_id in sorted(needed - {''}, key=int):
+        path = existing.get(parent_id)
+        if path is None or not path.is_file():
+            continue
+        try:
+            _name, author_id, issue = _local_root_author(
+                core, path, parent_id, accept_reply=True)
+            if issue or author_id != target_author_id:
+                continue
+            payload = core.load_snapshot_json(path)
+            # WTD v2 has a direct data primary. Do not accidentally promote an
+            # includes.tweets entry found by the generic finder into a local
+            # standalone reply anchor when the real primary has another ID.
+            direct_primary = obj(obj(payload).get('data'))
+            direct_id = valid_id(core._extract_metadata_from_node(direct_primary).get('tweet_id'))
+            if direct_id and direct_id != parent_id:
+                continue
+            node = core.find_primary_tweet_node(
+                payload, core.reconstruct_original_url('i', parent_id))
+            meta = obj(core._extract_metadata_from_node(node))
+            conversation_id = valid_id(meta.get('conversation_id'))
+            if conversation_id and conversation_id != parent_id:
+                anchors[parent_id] = conversation_id
+        except (OSError, ValueError, KeyError, TypeError):
+            # Invalid local files are never silently treated as a valid anchor.
+            continue
+    return anchors
 
 
 def unverified_reply_errors(mains: dict[str, dict], failed_roots: dict[str, str],
@@ -2589,8 +2874,8 @@ def _reply_stage_real_ancestor_ids(core, payload: dict, original_url: str) -> se
         if parent is None:
             break
         parent_meta = core._extract_metadata_from_node(parent)
-        expected_user = valid_id(metadata.get('in_reply_to_user_id'))
-        actual_user = valid_id(parent_meta.get('author_id'))
+        expected_user = valid_user_id(metadata.get('in_reply_to_user_id'))
+        actual_user = valid_user_id(parent_meta.get('author_id'))
         if expected_user and actual_user and expected_user != actual_user:
             break
         conversation = valid_id(metadata.get('conversation_id'))
@@ -2705,8 +2990,8 @@ def _missing_reply_ancestor_id(core, payload: dict, url: str, depth: int = 8) ->
         if parent is None:
             return pid
         pmeta = core._extract_metadata_from_node(parent)
-        expected_author = valid_id(meta.get('in_reply_to_user_id'))
-        actual_author = valid_id(pmeta.get('author_id'))
+        expected_author = valid_user_id(meta.get('in_reply_to_user_id'))
+        actual_author = valid_user_id(pmeta.get('author_id'))
         if expected_author and actual_author and expected_author != actual_author:
             return pid
         convo = valid_id(meta.get('conversation_id'))
@@ -2774,7 +3059,7 @@ def _verified_reply_update(core, old: dict, proposed: dict, url: str) -> tuple[d
             existing_tweet_ids.add(tid)
             inserted.append(raw)
         # Preserve all old included users/media. Add only dependencies of new tweets.
-        needed_users = {valid_id(core._extract_metadata_from_node(t).get('author_id'))
+        needed_users = {valid_user_id(core._extract_metadata_from_node(t).get('author_id'))
                         for t in inserted}
         needed_media = set()
         for tweet in inserted:
@@ -3454,7 +3739,7 @@ def prepare_stage6_existing_updates(core, json_dir: Path, existing: dict[str, Pa
                 primary = core.find_primary_tweet_node(working, url)
                 is_v2 = (isinstance(primary, dict)
                          and valid_id(obj(working.get('data')).get('id')) == host_id
-                         and valid_id(obj(working.get('data')).get('author_id')))
+                         and valid_user_id(obj(working.get('data')).get('author_id')))
                 proposed = deepcopy(working)
                 if is_v2:
                     enrich_reply_context(proposed, graph_posts, resolver, core)
@@ -3696,25 +3981,30 @@ def main(argv=None) -> int:
         }
         verified_local_roots, failed_local_roots = verify_local_roots(
             core, check_roots_from, existing, target, confirmed_author_id)
+        verified_local_replies = verify_local_reply_anchors(
+            core, selected_mains, existing, confirmed_author_id, excluded_ids)
         # Independently captured Wayback posts can be valid context even
         # without a target-authored tweet in this particular Response.
         local_context_ids = find_local_context_source_ids(
             core, json_dir, all_posts, existing)
+        selected, roles, scope_stats = choose_conversation_posts(
+            selected_mains, target, confirmed_author_id,
+            verified_local_roots, verified_local_replies)
         if not target_posts:
-            # Keep missing-root diagnostics, but do NOT reject verified
-            # local reply/quote context or unrelated harmless input.
-            failed_errors, blocked_replies = unverified_reply_errors(
+            # Once a verified local target REPLY anchors a captured descendant,
+            # the foreign conversation root is not required to be target-owned.
+            # Do not report a spurious missing-root failure for that descendant.
+            failed_errors, _ = unverified_reply_errors(
                 selected_mains, failed_local_roots, sources)
-            # A foreign tweet referenced by a VALID existing local primary
-            # does not require its own conversation root to be independently
-            # admitted: it is context only. Do not flag it as a blocked reply.
             failed_errors = [entry for entry in failed_errors
-                             if string(entry.get('tweet')) not in local_context_ids]
+                             if string(entry.get('tweet')) not in selected
+                             and string(entry.get('tweet')) not in local_context_ids]
             blocked_replies = sum(bool(entry.get('tweet')) for entry in failed_errors)
+            failed_root_ids = {string(e.get('root')) for e in failed_errors}
+            failed_local_roots = {rid: reason for rid, reason in failed_local_roots.items()
+                                  if rid in failed_root_ids}
             errors.extend(failed_errors)
         print(f'已验证目标账号作者 ID：{confirmed_author_id}')
-        selected, roles, scope_stats = choose_conversation_posts(
-            selected_mains, target, confirmed_author_id, verified_local_roots)
         context_only_ids: set[str] = set()
         context_only_reasons: dict[str, str] = {}
         # An otherwise unrelated post referenced by an existing local JSON is
@@ -3757,7 +4047,7 @@ def main(argv=None) -> int:
             if verified_local_roots:
                 legacy = obj(tweet.get('legacy'))
                 parent_id = valid_id(legacy.get('in_reply_to_status_id_str'))
-                stated_parent_author = valid_id(legacy.get('in_reply_to_user_id_str'))
+                stated_parent_author = valid_user_id(legacy.get('in_reply_to_user_id_str'))
                 if (parent_id in verified_local_roots and stated_parent_author
                         and stated_parent_author != verified_local_roots[parent_id]):
                     rejected_tweet_ids.add(tid)
@@ -3768,7 +4058,7 @@ def main(argv=None) -> int:
             if relation_issue:
                 rejected_tweet_ids.add(tid)
                 stats['invalid_reply_links'] += 1
-                errors.append({'kind': 'invalid', 'sources': sorted(sources.get(tid, [])), 'reason': '推文 ' + tid + ' 的回复关系有冲突，未导入'})
+                errors.append({'kind': 'invalid', 'sources': sorted(sources.get(tid, [])), 'reason': '推文 ' + tid + ' 的回复关系有冲突：' + relation_issue + '；未导入'})
                 continue
             parents_captured, missing_parent = available_reply_ancestors(tweet, all_posts)
             if missing_parent and missing_parent not in excluded_ids:
@@ -3878,41 +4168,65 @@ def main(argv=None) -> int:
         context_only_reasons.update(covered_reasons)
         if covered_ids:
             candidates = [c for c in candidates if c[0] not in covered_ids]
-        # Every discovered timeline tweet is counted exactly once: selected
-        # for this archive, blocked by local-root verification, or unrelated.
-        # In particular, a missing-root reply is NOT an "already existing" or
-        # "duplicate" tweet and must not silently disappear from the summary.
-        excluded_tweet_ids = excluded_ids.intersection(mains)
-        excluded_nested_ids = (excluded_ids.intersection(quoted) - excluded_tweet_ids)
+        # Read-only statistics. Determine the ENTIRE conversation membership
+        # from this Response + verified local WTD JSONs (including embedded
+        # ancestors), not solely from the subset selected for independent JSON.
+        # This never alters the original eligibility/import/repair procedures.
+        timeline_ids = set(mains)
+        excluded_tweet_ids = excluded_ids & timeline_ids
+        excluded_nested_ids = (excluded_ids & set(quoted)) - excluded_tweet_ids
         stats['excluded_independent'] = len(excluded_tweet_ids)
-        stats['excluded_already_existing'] = len(excluded_tweet_ids.intersection(occupied))
-        outside_ids = (set(mains).difference(selected)
-                       .difference(context_only_ids).difference(excluded_tweet_ids))
+        stats['excluded_already_existing'] = len(excluded_tweet_ids & occupied)
+        report_edges: dict[str, set[str]] = defaultdict(set)
+        target_seeds: set[str] = set()
+        for source_tweet in {**quoted, **selected_mains}.values():
+            _report_add_conversation_node(
+                core, source_tweet, report_edges, target_seeds,
+                confirmed_author_id, response=True)
+        local_embedded_ids = _report_local_archive_state(
+            core, existing, timeline_ids, report_edges, target_seeds,
+            confirmed_author_id)
+        target_conversation_ids = _report_conversation_membership(
+            report_edges, target_seeds) & timeline_ids
+        new_embedded_ids = _report_new_embedded_ids(
+            core, candidates, pending_old_updates, timeline_ids)
         failed_root_ids = {
             string(e.get('tweet')) for e in errors
             if isinstance(e, dict) and e.get('kind') == 'root_missing'
-            and string(e.get('tweet')) in outside_ids
+            and string(e.get('tweet')) in timeline_ids
         }
-        unrelated_ids = outside_ids.difference(failed_root_ids)
+        # '本地已有' includes *saved embedded-only* tweets for which no fresh
+        # embedding is being prepared; '仅作上下文' means a NEW placement.
+        # For saved independent JSON, '本地已有' takes precedence regardless
+        # of whether another newly imported reply also embeds it.
+        roles_report = _report_timeline_roles(
+            timeline_ids, excluded=excluded_tweet_ids,
+            prepared_independent={item[0] for item in candidates},
+            local_independent=set(existing) & timeline_ids,
+            new_embedded=new_embedded_ids,
+            local_embedded=local_embedded_ids,
+            failed=failed_root_ids | rejected_tweet_ids,
+            target_conversation_ids=target_conversation_ids,
+            referenced_locally=local_context_ids,
+            selected=set(selected),
+        )
+        existing_tweet_ids = roles_report['existing']
+        context_only_ids = roles_report['context']
+        verification_failed_ids = roles_report['failed']
+        unrelated_ids = roles_report['unrelated']
+        other_unimported_ids = roles_report['other']
+        stats['existing'] = len(existing_tweet_ids)
+        verification_failed = len(verification_failed_ids)
         print(f'\n账号：@{target}')
         print(f'响应文件：{stats["files_parsed"]}/{len(files)} 份有效；'
               f'发现 {len(mains)} 条不同的推文（按推文 ID 去重）')
         repeated = stats['timeline_items'] - len(sources)
         if repeated:
             print(f'响应内重复出现：{repeated} 次（已按推文 ID 合并，不计入上述发现数）')
-        # State the actual reasons instead of opaque "in scope / out of scope"
-        # categories. Verification failures include both unverified roots and
-        # invalid author/reply relationships among otherwise selected tweets.
-        verification_failed = (len(failed_root_ids)
-                               + stats['author_id_mismatch']
-                               + stats['invalid_reply_links'])
         print(f'准备新增：{len(candidates)} 条；本地已有：{stats["existing"]} 条；'
               f'仅作上下文：{len(context_only_ids)} 条；'
               f'主动排除：{stats["excluded_independent"] + len(excluded_nested_ids)} 条；'
               f'校验失败：{verification_failed} 条；无关对话：{len(unrelated_ids)} 条')
-        # Show exact tweet IDs only for nonzero categories. Root verification
-        # failures are outside 'selected', unlike per-tweet validation failures.
-        verification_failed_ids = failed_root_ids | rejected_tweet_ids
         show_tweet_category_details([
             ('本地已有', existing_tweet_ids),
             ('仅作上下文', context_only_ids),
@@ -3920,13 +4234,12 @@ def main(argv=None) -> int:
             ('校验失败', verification_failed_ids),
             ('无关对话', unrelated_ids),
         ], mains)
-        # Only unusual cases get an extra line. Keep every discovered tweet
-        # accounted for; do not disguise conversion errors as verification errors.
-        other_skipped = (len(mains) - len(candidates) - stats['existing']
-                         - len(context_only_ids) - stats['excluded_independent']
-                         - verification_failed - len(unrelated_ids))
-        if other_skipped:
-            print(f'其他未新增：{other_skipped} 条（如转换失败或文件名冲突，详见错误提示）。')
+        # These nodes belong to a target-involving conversation or a real
+        # local reference, but NO independent/embedded body is saved/planned.
+        # Do not claim they're unrelated or falsely count them as context.
+        if other_unimported_ids:
+            print(f'其他未归档：{len(other_unimported_ids)} 条（有关联，但没有新增或已保存的正文；或转换失败，详见错误提示）')
+            show_tweet_category_details([('其他未归档', other_unimported_ids)], mains)
         if excluded_ids:
             print(f'筛选：指定排除 {len(excluded_ids)} 个 ID，'
                   f'本次实际排除 {stats["excluded_independent"] + len(excluded_nested_ids)} 条')
@@ -4007,7 +4320,13 @@ def main(argv=None) -> int:
             total = len(sequence(manifest.get('snapshots')))
         manifest_note = ('snapshots.json已更新。' if manifest_changed.get('updated')
                          else 'snapshots.json无需更新。')
-        print(f'JSON 导入：新增 {len(written)} 条，原有 {stats["existing"]} 条；'
+        # Do not label already-embedded-only tweets as independent JSON files.
+        existing_primary_count = len(existing_tweet_ids & set(existing))
+        existing_embedded_only_count = len(existing_tweet_ids - set(existing))
+        embedded_note = (f'；另有 {existing_embedded_only_count} 条仅在旧 JSON 中已有嵌入正文'
+                         if existing_embedded_only_count else '')
+        print(f'JSON 导入：新增独立 JSON {len(written)} 份，'
+              f'本地已有独立 JSON {existing_primary_count} 份{embedded_note}；'
               f'归档清单共 {total} 条。{manifest_note}')
         if args.restore_historical_profile:
             print_historical_profile_report(written_historical_profile_fields)

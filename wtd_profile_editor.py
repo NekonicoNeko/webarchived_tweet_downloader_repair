@@ -20,7 +20,8 @@ TXT 示例（只写要修改的字段，未列出的字段保持不变）：
 
 TXT 使用 UTF-8，支持 # 注释、JSON 字符串及简单不带引号的文字值。
 支持 WTD includes.users / IA 旧版 API v1 / X GraphQL 及 Wayback HTML Capture 用户资料。
-新版 X GraphQL 的头像、简介、位置、简介实体和蓝标认证按实际嵌套结构读写；
+新版 X GraphQL 的头像、简介、位置、简介实体和蓝标认证按实际字段路径读写；
+兼容新版顶层 is_blue_verified、core.created_at、website.url，兼容旧版 GraphQL。
 verified 和 is_blue_verified 是不同字段，不能互相代替。
 未在网页出现的资料不自动推断，修改只对明确写入 TXT 的字段生效。
 编辑操作只对匹配的数字用户 ID 生效；不更改作者 ID、推文 ID、回复关系。
@@ -173,7 +174,8 @@ def to_fields(kind: str, profile: dict) -> dict:
     legacy = profile.get('legacy') if has_legacy_profile(profile.get('legacy')) else {}
     result = legacy_to_fields(legacy)
     core = profile.get('core') if isinstance(profile.get('core'), dict) else {}
-    for field, key in (('username', 'screen_name'), ('name', 'name')):
+    for field, key in (('username', 'screen_name'), ('name', 'name'),
+                       ('created_at', 'created_at')):
         if key in core:
             result[field] = deepcopy(core[key])
     # Wayback HTML Capture and newer GraphQL user_result nodes do not require
@@ -184,12 +186,22 @@ def to_fields(kind: str, profile: dict) -> dict:
         ('location', 'location', 'location'),
         ('protected', 'privacy', 'protected'),
         ('verified', 'verification', 'verified'),
-        ('is_blue_verified', 'verification', 'is_blue_verified'),
     )
     for field, section, key in nested:
         container = profile.get(section)
         if isinstance(container, dict) and key in container:
             result[field] = deepcopy(container[key])
+    # The latest TweetDetail puts blue verification at User.is_blue_verified,
+    # while older GraphQL variants may place it under verification.
+    if 'is_blue_verified' in profile:
+        result['is_blue_verified'] = deepcopy(profile['is_blue_verified'])
+    else:
+        verification = profile.get('verification')
+        if isinstance(verification, dict) and 'is_blue_verified' in verification:
+            result['is_blue_verified'] = deepcopy(verification['is_blue_verified'])
+    website = profile.get('website')
+    if isinstance(website, dict) and 'url' in website:
+        result['url'] = deepcopy(website['url'])
     bio = profile.get('profile_bio')
     if ('entities' not in result and isinstance(bio, dict)
             and 'entities' in bio):
@@ -349,13 +361,6 @@ def edit_graphql(user: dict, fields: dict) -> int:
     changes = 0
     legacy = user.get('legacy')
     genuine_legacy = has_legacy_profile(legacy)
-    if not genuine_legacy:
-        unsupported = sorted(set(fields) & {'url', 'created_at'})
-        if unsupported:
-            raise ProfileEditError(
-                '当前新版 GraphQL / Wayback 用户对象没有可写的旧版用户资料，不能可靠写入：'
-                + ', '.join(unsupported))
-
     if genuine_legacy:
         # Retain previous legacy compatibility; when a modern nested field also
         # exists, update it too, to prevent diverging user data in one payload.
@@ -367,6 +372,11 @@ def edit_graphql(user: dict, fields: dict) -> int:
     for field, key in (('username', 'screen_name'), ('name', 'name')):
         if field in fields:
             changes += set_graphql_field(user, 'core', key, fields[field])
+    # New GraphQL stores registration time in core.created_at; old GraphQL
+    # can still have only legacy.created_at. Do not invent a modern core node
+    # for otherwise legacy-only objects.
+    if 'created_at' in fields and (isinstance(user.get('core'), dict) or not genuine_legacy):
+        changes += set_graphql_field(user, 'core', 'created_at', fields['created_at'])
 
     nested = (
         ('profile_image_url', 'avatar', 'image_url'),
@@ -374,11 +384,29 @@ def edit_graphql(user: dict, fields: dict) -> int:
         ('location', 'location', 'location'),
         ('protected', 'privacy', 'protected'),
         ('verified', 'verification', 'verified'),
-        ('is_blue_verified', 'verification', 'is_blue_verified'),
     )
     for field, section, key in nested:
         if field in fields:
             changes += set_graphql_field(user, section, key, fields[field])
+
+    # The latest GraphQL uses website.url; keep legacy.url synchronized when
+    # it exists, without creating a phantom website on legacy-only objects.
+    if 'url' in fields and (isinstance(user.get('website'), dict) or not genuine_legacy):
+        changes += set_graphql_field(user, 'website', 'url', fields['url'])
+
+    # Blue verification is separate from verification.verified. Update the
+    # actual top-level field in modern TweetDetail, and any existing old-style
+    # verification.is_blue_verified without inventing the wrong location.
+    if 'is_blue_verified' in fields:
+        value = fields['is_blue_verified']
+        old_verification = user.get('verification')
+        has_old_blue = isinstance(old_verification, dict) and 'is_blue_verified' in old_verification
+        if 'is_blue_verified' in user or not has_old_blue:
+            if user.get('is_blue_verified') != value:
+                user['is_blue_verified'] = deepcopy(value)
+                changes += 1
+        if has_old_blue:
+            changes += set_graphql_field(user, 'verification', 'is_blue_verified', value)
 
     # Recent X GraphQL keeps bio entities under profile_bio, whereas older
     # GraphQL user results also carry legacy.entities. When both are present,
