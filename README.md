@@ -52,7 +52,9 @@ python "browser_response_import.py" username "response.txt"
 --exclude-ids tweetid  
 排除指定id推文不导入独立json，支持txt  
 --restore-historical-profile  
-开启时优先向前寻找本地最接近的历史推文恢复用户信息
+开启时优先向前寻找本地最接近的历史推文恢复用户信息  
+--tweetdetail-target-only  
+只导入通过文件名识别的目标ID推文
 
 --no-auto-repair-existing  
 跳过⑥  
