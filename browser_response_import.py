@@ -17,6 +17,7 @@ Media and HTML generation delegate to WTD's existing implementation.
     python "browser_response_import.py" USER response.txt --restore-historical-profile
     python "browser_response_import.py" USER response.json --exclude-ids 1234567890123456789 2345678901234567890
     python "browser_response_import.py" USER response.json --exclude-ids "excluded_ids.txt"
+    python "browser_response_import.py" USER TweetDetail_1234567890123456789_2026-12-05.json --tweetdetail-target-only
 
 Default is FULL IMPORT: write missing snapshots, fetch original media URLs,
 automatically repair quote/reply JSON context, then download media and rebuild
@@ -38,6 +39,12 @@ No other archive is read; local content is not modified by anchor verification.
 Unrelated conversations and embedded quote cards are never bulk-imported.
 This script cannot discover replies absent from the supplied network Responses.
 Original response files are neither changed nor removed.
+--tweetdetail-target-only (opt-in): accept only the explicitly captured focal
+TweetDetail tweet per input file (verified against TweetDetail_ID filename),
+never independently archive side-loaded ancestors, siblings or other replies.
+Genuine captured ancestors may still be used as context IN that focal tweet;
+only focal bodies may repair other existing local reply/quote JSONs. Unknown
+or inconsistent filename IDs are refused, not guessed from timeline order.
 2026 x-web TweetDetail/Relay fields are normalized on copies before legacy
 integrity checks. A malformed/inconsistent media or reply record is rejected;
 no existing WTD snapshot is overwritten. Historical profile restoration remains
@@ -47,7 +54,8 @@ ID with a different Response username requires explicit interactive second
 confirmation before importing (scan only reports the warning).
 --restore-historical-profile explicitly enables historical target-account profile restoration using
 existing local WTD JSON, regardless of whether each valid snapshot came
-from Wayback or browser Response import. Identity checks use numeric IDs.
+from Wayback or browser Response import; also restore target-ID @mention display
+names by each tweet publication time. Identity checks use numeric IDs.
 Console diagnostics are concise Chinese summaries grouped by missing ancestor
 or unverifiable root. Missing ancestors are checked against real, valid local
 WTD primary JSON before any warning is issued. Only affected source response FILENAMES are displayed,
@@ -946,6 +954,130 @@ def collect_response_files(paths: list[str]) -> list[Path]:
     if not found:
         raise ImportErrorSafe('No .txt / .json response files found.')
     return found
+
+
+# The capture extension stores the requested /status/ID in the file name.
+# TweetDetail data itself does NOT reliably indicate the requested focal tweet:
+# its timeline can start with ancestors and continue with unrelated replies.
+TWEETDETAIL_FILE_RE = re.compile(r'^TweetDetail_(\d{5,25})(?:_|\.|$)', re.IGNORECASE)
+
+
+def filter_tweetdetail_target_files(files: list[Path]) -> tuple[list[Path], set[str]]:
+    """Keep only captures with a verifiable per-file requested TweetDetail ID.
+
+    Validation happens BEFORE read_responses merges input, since a skipped
+    capture must not contribute incidental replies, quote cards, conflicts,
+    username observations, or other updates to the archive.
+    """
+    accepted: list[Path] = []
+    focal_ids: set[str] = set()
+    skipped: list[tuple[str, str]] = []
+    for path in files:
+        match = TWEETDETAIL_FILE_RE.match(path.name)
+        if not match or not valid_id(match.group(1)):
+            skipped.append((path.name, '文件名不是 TweetDetail_推文ID_时间.json/txt 格式'))
+            continue
+        focal = match.group(1)
+        try:
+            data = json.loads(path.read_text(encoding='utf-8-sig'))
+            if not isinstance(data, dict):
+                raise ValueError('JSON 根结构不是对象')
+            valid_focal = any(
+                tweet_id(t) == focal and not author_integrity_issue(t)
+                for t in iter_timeline_results(data)
+            )
+        except (OSError, UnicodeError, ValueError, TypeError) as exc:
+            skipped.append((path.name, '无法读取或解析有效 Response：' + str(exc)))
+            continue
+        if not valid_focal:
+            skipped.append((path.name, '文件名中的目标推文 ' + focal + ' 没有对应的有效正文'))
+            continue
+        accepted.append(path)
+        focal_ids.add(focal)
+    if skipped:
+        print(f'仅目标推文模式：跳过无法识别目标的文件 {len(skipped)} 份，'
+              f'其内容不参与导入、上下文补全或统计：', flush=True)
+        for name, reason in skipped:
+            print(f'  - {name}：{reason}', flush=True)
+    return accepted, focal_ids
+
+
+def choose_tweetdetail_focals(files: list[Path], mains: dict[str, dict],
+                              sources: dict[str, set[str]]) -> set[str]:
+    """Use a per-file, *verified* focal ID; never infer it from timeline order.
+
+    Even when many files are combined and the focal appears in other files,
+    the named file must itself have supplied that tweet. This prevents a
+    wrong/renamed response from silently selecting someone else's reply.
+    """
+    focal_ids: set[str] = set()
+    for path in files:
+        match = TWEETDETAIL_FILE_RE.match(path.name)
+        if not match:
+            raise ImportErrorSafe(
+                '仅目标推文模式要求由扩展保存的 TweetDetail_推文ID_时间.json/txt 文件名：'
+                + path.name + '；未修改归档。')
+        tid = valid_id(match.group(1))
+        if not tid or tid not in mains or str(path) not in sources.get(tid, set()):
+            raise ImportErrorSafe(
+                'TweetDetail 文件名的目标推文 ' + (tid or match.group(1))
+                + ' 未在此文件中找到有效的对应正文：' + path.name
+                + '；不能猜测目标，已取消导入。')
+        focal_ids.add(tid)
+    return focal_ids
+
+
+def only_focal_and_ancestors(mains: dict[str, dict], quotes: dict[str, dict],
+                             focals: set[str], excluded_ids: set[str]
+                             ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+    """Make a *strict* import scope for selected TweetDetail focal tweets.
+
+    First dict: permitted independent candidates (focals ONLY).
+    Second dict: focal tweets + their explicit captured ancestors, used solely
+    to construct genuine focal reply ancestry/quotes, never as independent
+    candidates. Third dict: EXACT focal posts that may repair old snapshots.
+    Side-loaded siblings and descendants, even in the same conversation,
+    cannot be imported or used to mutate unrelated existing JSONs.
+    """
+    allowed = set(focals) - excluded_ids
+    frontier = list(sorted(allowed, key=int))
+    while frontier:
+        tid = frontier.pop()
+        tweet = mains.get(tid)
+        if not tweet:
+            continue
+        parent_id = valid_id(obj(tweet.get('legacy')).get('in_reply_to_status_id_str'))
+        if parent_id and parent_id in mains and parent_id not in excluded_ids and parent_id not in allowed:
+            # A real parent edge is necessary: merely sharing a root/username
+            # must never admit an unrelated timeline sibling.
+            allowed.add(parent_id)
+            frontier.append(parent_id)
+    # Only quote cards genuinely referenced by allowed focal/ancestry posts
+    # are retained. These cards are NOT independently imported.
+    used_quotes: set[str] = set()
+    pending_quotes: list[str] = []
+    for tid in allowed:
+        tweet = mains[tid]
+        raw = obj(tweet.get('legacy'))
+        qid = valid_id(raw.get('quoted_status_id_str'))
+        nested = tweet_id(obj(obj(tweet.get('quoted_status_result')).get('result')))
+        for ref in (qid, nested):
+            if ref and ref in quotes and ref not in excluded_ids and ref not in used_quotes:
+                used_quotes.add(ref)
+                pending_quotes.append(ref)
+    while pending_quotes:
+        q = quotes[pending_quotes.pop()]
+        qid = valid_id(obj(q.get('legacy')).get('quoted_status_id_str'))
+        nested = tweet_id(obj(obj(q.get('quoted_status_result')).get('result')))
+        for ref in (qid, nested):
+            if ref and ref in quotes and ref not in excluded_ids and ref not in used_quotes:
+                used_quotes.add(ref)
+                pending_quotes.append(ref)
+    selected = {tid: mains[tid] for tid in sorted(allowed & focals, key=int)}
+    scope = {tid: mains[tid] for tid in sorted(allowed, key=int)}
+    context = {tid: quotes[tid] for tid in used_quotes}
+    context.update(scope)
+    return selected, context, {tid: mains[tid] for tid in selected}
 
 
 def read_responses(paths: list[Path], *,
@@ -2134,16 +2266,64 @@ class LocalHistoricalProfiles:
 
 
 def restore_target_profiles(payload: dict, target_id: str,
-                            history: LocalHistoricalProfiles) -> tuple[dict, int]:
-    """Restore only matching target ID profiles, including reply-chain payloads.
+                            history: LocalHistoricalProfiles,
+                            *, mention_stats: Counter | None = None) -> tuple[dict, int]:
+    """Restore the target author's complete profile and verified-ID mention names.
 
-    Each nested payload's own primary publish time is used when available.
-    Keeps other authors and all tweet IDs, text, edges and media unchanged.
+    Each nested payload uses its own primary publish time where available;
+    each included tweet uses its own publish time when choosing the historical
+    display name of a mention. Only ``entities.mentions[].name`` is corrected
+    for mentions whose numeric ID is exactly the verified target account ID.
+    Preserve mention usernames, positions, tweet text, authors, relationships
+    and media. Never substitute another user's profile or guess a missing name.
     """
-    if not target_id or not history.by_id.get(target_id):
+    if not target_id:
+        return payload, 0
+    if not history.by_id.get(target_id) and mention_stats is None:
         return payload, 0
     changed = 0
     visited: set[int] = set()
+
+    def tweet_published(tweet: dict, fallback_time: datetime | None) -> datetime | None:
+        # WTD v2 nodes use ISO timestamps. Older embedded tweet nodes may use
+        # Twitter's legacy created_at; iso_date supports both without guesses.
+        created = tweet.get('created_at') or obj(tweet.get('legacy')).get('created_at')
+        normalized = iso_date(created)
+        if normalized:
+            try:
+                return datetime.fromisoformat(normalized.replace('Z', '+00:00'))
+            except ValueError:
+                pass
+        return fallback_time
+
+    def restore_mentions(tweet: dict, fallback_time: datetime | None) -> None:
+        nonlocal changed
+        mentions = sequence(obj(tweet.get('entities')).get('mentions'))
+        if not mentions:
+            return
+        # Ignore the displayed @handle when establishing identity: an old
+        # handle may have been acquired by a completely different account.
+        matched = [mention for mention in mentions
+                   if isinstance(mention, dict)
+                   and valid_user_id(mention.get('id')) == target_id]
+        if not matched:
+            return
+        published = tweet_published(tweet, fallback_time)
+        sample = history.historical(target_id, published) if published else None
+        historical_name = obj(sample).get('name')
+        if not isinstance(historical_name, str) or not historical_name.strip():
+            if mention_stats is not None:
+                mention_stats['missing'] += len(matched)
+            return  # No historical nickname: retain existing values.
+        for mention in matched:
+            if mention.get('name') != historical_name:
+                mention['name'] = historical_name
+                changed += 1
+                if mention_stats is not None:
+                    mention_stats['updated'] += 1
+            elif mention_stats is not None:
+                mention_stats['unchanged'] += 1
+
     def visit(node, fallback_time: datetime | None = None):
         nonlocal changed
         if isinstance(node, list):
@@ -2154,13 +2334,7 @@ def restore_target_profiles(payload: dict, target_id: str,
             return
         visited.add(id(node))
         main = obj(node.get('data'))
-        published = fallback_time
-        if main.get('created_at'):
-            try:
-                dt = datetime.fromisoformat(string(main['created_at']).replace('Z', '+00:00'))
-                published = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
-            except ValueError:
-                pass
+        published = tweet_published(main, fallback_time)
         inc = obj(node.get('includes'))
         if published:
             old = history.historical(target_id, published)
@@ -2182,11 +2356,32 @@ def restore_target_profiles(payload: dict, target_id: str,
                         )
                         user.clear()
                         user.update(replacement)
+        # Mention names live on tweet entities, not in includes.users. Use the
+        # actual publishing time of each included tweet rather than the root
+        # tweet's date, which may differ in long reply or quote chains.
+        if main:
+            restore_mentions(main, published)
+        for tweet in sequence(inc.get('tweets')):
+            if isinstance(tweet, dict):
+                restore_mentions(tweet, published)
         for child in node.values():
             if isinstance(child, (dict, list)):
                 visit(child, published)
     visit(payload)
     return payload, changed
+
+
+def print_historical_mention_report(per_tweet: dict[str, Counter],
+                                    tweet_ids: list[str], *, scan: bool = False) -> None:
+    totals = Counter()
+    for tid in tweet_ids:
+        totals.update(per_tweet.get(tid, Counter()))
+    if not sum(totals.values()):
+        return
+    phase = '（扫描预览）' if scan else ''
+    print(f'历史 @提及昵称恢复{phase}：修正 {totals["updated"]} 处；'
+          f'原本正确 {totals["unchanged"]} 处；'
+          f'缺少历史昵称 {totals["missing"]} 处（保持原值）。')
 
 
 def print_historical_profile_report(field_changes: list[int], *, scan: bool = False) -> None:
@@ -3643,7 +3838,9 @@ def manual_media_import(argv: list[str]) -> int:
 
 def prepare_stage6_existing_updates(core, json_dir: Path, existing: dict[str, Path],
                                     candidates: list, graph_posts: dict[str, dict],
-                                    excluded_ids: set[str]) -> tuple[dict, dict]:
+                                    excluded_ids: set[str],
+                                    *, trigger_source_ids: set[str] | None = None
+                                    ) -> tuple[dict, dict]:
     """⑥ One local-only repair pass for all current-Response reply/quote sources.
 
     Discover affected existing primary snapshots once, and prepare AT MOST ONE
@@ -3668,6 +3865,13 @@ def prepare_stage6_existing_updates(core, json_dir: Path, existing: dict[str, Pa
     if not source_components or not json_dir.is_dir():
         return pending, report
     source_ids = set(source_components)
+    # In focal-only mode, captured ancestors and nested quotes are available as
+    # *content*, but only explicitly named focal tweets may cause a local JSON
+    # to be selected for repair. This prevents unrelated sibling updates.
+    trigger_ids = (source_ids if trigger_source_ids is None
+                   else source_ids & set(trigger_source_ids))
+    if not trigger_ids:
+        return pending, report
 
     # Build an evidence-based reply graph from old primary / embedded records.
     # Reachability handles A->C->B even when C only exists in a separate old
@@ -3700,15 +3904,15 @@ def prepare_stage6_existing_updates(core, json_dir: Path, existing: dict[str, Pa
             supported = set(core._get_referenced_tweet_ids(node, 'quoted'))
             if supported:
                 quote_edges.update((supported & set(core._wtdq_quote_ids(core, node)))
-                                   & source_ids)
+                                   & trigger_ids)
         records.append((path, host_id, url, quote_edges))
 
     children: dict[str, set[str]] = defaultdict(set)
     for child, parents in parent_claims.items():
         if len(parents) == 1:
             children[next(iter(parents))].add(child)
-    queue = deque(sorted(source_ids, key=int))
-    traversed = set(source_ids)
+    queue = deque(sorted(trigger_ids, key=int))
+    traversed = set(trigger_ids)
     reply_affected_ids: set[str] = set()
     while queue:
         ancestor = queue.popleft()
@@ -3769,7 +3973,17 @@ def prepare_stage6_existing_updates(core, json_dir: Path, existing: dict[str, Pa
                     cleared_error_ids.update(cleared)
 
             added_quote_ids: set[str] = set()
-            if quote_hit:
+            # Both import modes must repair quotes carried by newly VERIFIED
+            # reply ancestors. Previously this ran for a new parent only in
+            # --tweetdetail-target-only mode, leaving normal imports with the
+            # parent body embedded but its quoted tweet(s) absent. Do not use
+            # reply_hit alone in normal mode: only an accepted, real ancestor
+            # addition (or a pre-existing direct quote hit) triggers this pass.
+            if (quote_hit or added_reply_ids
+                    or (trigger_source_ids is not None and reply_hit)):
+                # The same Response supplies the quoted nodes; nested quotes
+                # are followed by enrich_quote_context. Do not fetch external
+                # posts or change the archived primary tweet.
                 proposed = deepcopy(working)
                 quote_sources: dict[str, set[str]] = {}
                 enrich_quote_context(proposed, graph_posts, quote_resolver, core,
@@ -3878,7 +4092,7 @@ def main(argv=None) -> int:
     parser.add_argument('--scan', action='store_true', help='Read-only preview; write/download/render nothing (alias: scan USER RESPONSE)')
     parser.add_argument('--json-only', action='store_true', help='Only import JSON; intentionally skip all media and HTML steps')
     parser.add_argument('--restore-historical-profile', action='store_true',
-                        help='Opt in to replacing ONLY the target account profile with local historical JSON data; default preserves Response profiles')
+                        help='Restore the target account complete historical profile and matching-ID @mention display names from local JSON; default preserves Response data')
     parser.add_argument('--no-auto-repair-existing', action='store_true',
                         help='Disable stage ⑥ local repairs of existing reply/quote JSON from this Response')
     parser.add_argument('--no-post-repair', action='store_true',
@@ -3890,6 +4104,8 @@ def main(argv=None) -> int:
     parser.add_argument('--post-repair-use-x-api', action='store_true',
                         help='Opt in to X Developer API fallback for missing quotes AND reply parents')
     parser.add_argument('--workers', type=int, default=8, metavar='N', help='WTD media/render workers (default: 8)')
+    parser.add_argument('--tweetdetail-target-only', action='store_true',
+                        help='Only each valid TweetDetail_ID filename focal tweet; skip invalid filenames. Keep genuine parent/quote ancestry as embedded context, no incidental replies; foreign focal only repairs verified local context')
     parser.add_argument('--exclude-ids', nargs='+', action='append', metavar='ID_OR_TXT',
                         help='Exclude IDs from current import (including embedded reply/quote '
                              'content and online recovery). Accept direct IDs, comma-separated '
@@ -3911,6 +4127,11 @@ def main(argv=None) -> int:
         parser.error(str(exc))
     try:
         files = collect_response_files(args.responses)
+        if args.tweetdetail_target_only:
+            files, _ = filter_tweetdetail_target_files(files)
+            if not files:
+                print('仅目标推文模式：没有可识别的目标文件，本次未导入，归档未修改。')
+                return 0
         username_observations: list[tuple[str, str, str, str]] = []
         mains, quoted, sources, warnings, errors, stats = read_responses(
             files, username_observations=username_observations)
@@ -3927,11 +4148,55 @@ def main(argv=None) -> int:
             check_post_repair_support(core)
         output_path, asset_dir, media_dir, json_dir, asset_name = core.build_output_paths(target)
         manifest, existing, occupied = collect_existing(core, asset_dir, json_dir, target)
-        # Remove excluded IDs from both main timeline sources and nested quotes.
-        # Keep the original mains only for accurate exclusion diagnostics.
-        selected_mains = {tid: t for tid, t in mains.items() if tid not in excluded_ids}
-        all_posts = {tid: t for tid, t in {**quoted, **selected_mains}.items()
-                     if tid not in excluded_ids}
+        # Default keeps the original full-response import behavior unchanged.
+        # Opt-in target-only mode scopes the Response BEFORE any conversion,
+        # context repair or unrelated-conversation detection.
+        stage6_sources = None
+        if args.tweetdetail_target_only:
+            focal_ids = choose_tweetdetail_focals(files, mains, sources)
+            focal_posts, scoped_posts, stage6_sources = only_focal_and_ancestors(
+                mains, quoted, focal_ids, excluded_ids)
+            original_count = len(mains)
+            mains = {tid: t for tid, t in mains.items() if tid in scoped_posts}
+            quoted = {tid: t for tid, t in quoted.items() if tid in scoped_posts}
+            # In this mode independent eligibility is limited to requested IDs;
+            # captured ancestors are *only* contextual sources, and other
+            # timeline entries are never eligible for independent import.
+            selected_mains = focal_posts
+            all_posts = scoped_posts
+            # Invalid/unrelated replies in a large TweetDetail timeline must
+            # not cause a focal-only import to fail its final exit status or
+            # ask for historical-username confirmation. Keep relevant bad
+            # ancestor errors, if their ID is explicitly on the focal chain.
+            relevant_for_errors = set(scoped_posts)
+            for _node in scoped_posts.values():
+                _pid = valid_id(obj(_node.get('legacy')).get('in_reply_to_status_id_str'))
+                if _pid:
+                    relevant_for_errors.add(_pid)
+            _filtered_errors = []
+            for _error in errors:
+                _text = string(obj(_error).get('reason'))
+                _match = re.search(r'推文 (\d{5,25})', _text)
+                if (obj(_error).get('kind') == 'input' and _match
+                        and _match.group(1) not in relevant_for_errors):
+                    continue
+                _filtered_errors.append(_error)
+            errors = _filtered_errors
+            username_observations = [row for row in username_observations
+                                     if row[2] in scoped_posts]
+            print('仅 TweetDetail 目标推文模式：目标 {0} 条；上级上下文 {1} 条；'
+                  '忽略顺带回复 {2} 条。'.format(
+                      len(focal_ids), len(set(mains) - set(focal_posts)),
+                      original_count - len(mains)))
+            if excluded_ids & focal_ids:
+                print('提示：目标推文中有 {0} 条被 --exclude-ids 排除。'.format(
+                    len(excluded_ids & focal_ids)))
+        else:
+            # Remove excluded IDs from both main timeline sources and nested quotes.
+            # Keep the original mains only for accurate exclusion diagnostics.
+            selected_mains = {tid: t for tid, t in mains.items() if tid not in excluded_ids}
+            all_posts = {tid: t for tid, t in {**quoted, **selected_mains}.items()
+                         if tid not in excluded_ids}
         context_resolver = LocalContextResolver(core, json_dir, existing,
                                                 blocked_ids=excluded_ids)
         local_added_context = 0
@@ -3987,10 +4252,28 @@ def main(argv=None) -> int:
         # without a target-authored tweet in this particular Response.
         local_context_ids = find_local_context_source_ids(
             core, json_dir, all_posts, existing)
+        # In target-only mode, target-authored ancestors from the Response may
+        # prove that the *focal* is their descendant, even though those
+        # ancestors must never be saved as independent snapshots merely for
+        # appearing on the focal's reply chain. Select using the verified
+        # contextual ancestry, then strictly intersect with focal IDs.
+        selection_basis = (mains if args.tweetdetail_target_only
+                           else selected_mains)
         selected, roles, scope_stats = choose_conversation_posts(
-            selected_mains, target, confirmed_author_id,
+            selection_basis, target, confirmed_author_id,
             verified_local_roots, verified_local_replies)
-        if not target_posts:
+        if args.tweetdetail_target_only:
+            selected = {tid: t for tid, t in selected.items()
+                        if tid in selected_mains}
+            roles = {tid: role for tid, role in roles.items()
+                     if tid in selected}
+            scope_stats = Counter(roles.values())
+            scope_stats['unrelated_timeline_posts'] = len(mains) - len(selected)
+        if not target_posts and not args.tweetdetail_target_only:
+            # In focal-only mode a foreign tweet is *allowed* as a context
+            # source even when its conversation root belongs to someone else.
+            # An unverified target-owned root must not create spurious errors
+            # or prevent stage-6 exact-ID repairs of locally saved target JSON.
             # Once a verified local target REPLY anchors a captured descendant,
             # the foreign conversation root is not required to be target-owned.
             # Do not report a spurious missing-root failure for that descendant.
@@ -4027,6 +4310,7 @@ def main(argv=None) -> int:
         # It must never be reused as an embedded source during this import.
         candidates = []
         historical_profile_fields_by_id: dict[str, int] = {}
+        historical_mention_stats_by_id: dict[str, Counter] = {}
         # Keep the exact IDs behind the four summary counters for diagnostics.
         existing_tweet_ids: set[str] = set()
         excluded_tweet_ids: set[str] = set()
@@ -4117,9 +4401,11 @@ def main(argv=None) -> int:
                 # the flag, keep the Response's own profile information.
                 # Author verification by numeric ID remains unconditional.
                 profile_fields_changed = 0
+                restored_mentions = Counter()
                 if args.restore_historical_profile:
                     snapshot, profile_fields_changed = restore_target_profiles(
-                        snapshot, confirmed_author_id, history)
+                        snapshot, confirmed_author_id, history,
+                        mention_stats=restored_mentions)
                 # Manifest URL follows the primary profile used in this
                 # snapshot (Response by default, restored when opted in).
                 # Media URLs and tweet IDs are unchanged.
@@ -4147,6 +4433,7 @@ def main(argv=None) -> int:
                 context_quote_missing.update(unresolved_quotes)
                 if args.restore_historical_profile:
                     historical_profile_fields_by_id[tid] = profile_fields_changed
+                    historical_mention_stats_by_id[tid] = restored_mentions
                 local_added_context += len(added_missing_parent & newly_embedded_by_source.get('local', set()))
                 response_added_context += len(added_missing_parent & newly_embedded_by_source.get('response', set()))
                 unresolved_context += int(bool(unresolved and unresolved not in excluded_ids))
@@ -4160,7 +4447,9 @@ def main(argv=None) -> int:
         stage6_report: dict = {}
         if not args.no_auto_repair_existing:
             pending_old_updates, stage6_report = prepare_stage6_existing_updates(
-                core, json_dir, existing, candidates, all_posts, excluded_ids)
+                core, json_dir, existing, candidates, all_posts, excluded_ids,
+                trigger_source_ids=(set(stage6_sources)
+                                    if stage6_sources is not None else None))
         covered_ids, covered_reasons = classify_context_only_foreign_replies(
             core, selected, confirmed_author_id, existing,
             candidates, pending_old_updates)
@@ -4262,6 +4551,9 @@ def main(argv=None) -> int:
                 print_historical_profile_report(
                     [historical_profile_fields_by_id.get(candidate[0], 0)
                      for candidate in candidates], scan=True)
+                print_historical_mention_report(
+                    historical_mention_stats_by_id,
+                    [candidate[0] for candidate in candidates], scan=True)
             print('扫描完成：没有修改归档文件。')
             if blocked_replies:
                 print(f'扫描结果：{blocked_replies} 条回复因根推文无法验证而未纳入。')
@@ -4290,6 +4582,7 @@ def main(argv=None) -> int:
         json_dir.mkdir(parents=True, exist_ok=True)
         written = []
         written_historical_profile_fields: list[int] = []
+        written_historical_tweet_ids: list[str] = []
         for tid, snapshot, ts, original_url, dest, _, _, _ in candidates:
             try:
                 fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
@@ -4309,6 +4602,7 @@ def main(argv=None) -> int:
             written.append(core.SnapshotRecord(timestamp=ts, original_url=original_url, json_path=dest))
             if args.restore_historical_profile:
                 written_historical_profile_fields.append(historical_profile_fields_by_id.get(tid, 0))
+                written_historical_tweet_ids.append(tid)
 
         manifest_changed: dict = {}
         # A context-only import MUST NOT touch snapshots.json. This applies
@@ -4330,6 +4624,9 @@ def main(argv=None) -> int:
               f'归档清单共 {total} 条。{manifest_note}')
         if args.restore_historical_profile:
             print_historical_profile_report(written_historical_profile_fields)
+            print_historical_mention_report(
+                historical_mention_stats_by_id,
+                written_historical_tweet_ids)
         if args.no_auto_repair_existing:
             print('本地旧推文修复：已跳过（--no-auto-repair-existing）。')
         else:
