@@ -5412,6 +5412,367 @@ def snapshot_has_reply_chain_seed(data: dict, original_url: str, depth: int) -> 
     return False
 
 
+# WTD_REPLY_IDEMPOTENT_V1_BEGIN
+# The verification/merge routines below are adapted from the existing
+# browser_response_import.py stage-8 repair logic (v63). Standalone WTD has
+# no dependency on the importer at runtime.
+_WTD_REPLY_IDEMPOTENT_V1 = True
+from copy import deepcopy
+
+
+def _wtd_reply_obj(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _wtd_reply_sequence(value):
+    return value if isinstance(value, list) else []
+
+
+def _wtd_reply_string(value):
+    return value if isinstance(value, str) else str(value) if value is not None else ''
+
+
+def _wtd_reply_valid_id(value):
+    value = _wtd_reply_string(value).strip()
+    return value if value.isascii() and value.isdigit() and 5 <= len(value) <= 25 else ''
+
+
+def _wtd_reply_valid_user_id(value):
+    return _wtd_reply_valid_id(value)
+
+
+# _WTD_NESTED_REPLY_CACHE_V2_BEGIN
+_WTD_NESTED_REPLY_CACHE_V2 = True
+
+
+def _wtd_nested_reply_content_index(core, root: dict) -> dict:
+    """Index real tweet bodies in includes and recursively embedded reply caches.
+
+    Unlike the old one-level scanner, this sees C in A -> B -> C when C is
+    preserved inside B's cached payload. Parent-edge validation happens in the
+    caller; a bare referenced ID is never accepted as a recovered body.
+    """
+    if not isinstance(root, dict):
+        return {}
+    index = {}
+    seen_nodes = set()
+    seen_payloads = set()
+    stack = [(root, 0)]
+    inspected = 0
+
+    def add_node(node, expected_id=''):
+        if not isinstance(node, dict):
+            return
+        meta = core._extract_metadata_from_node(node)
+        tid = str(meta.get('tweet_id') or '').strip()
+        if not (tid.isascii() and tid.isdigit() and 5 <= len(tid) <= 25):
+            return
+        if expected_id and tid != expected_id:
+            return
+        text = core._extract_tweet_text_from_node(node)
+        attachments = node.get('attachments')
+        attachments = attachments if isinstance(attachments, dict) else {}
+        keys = attachments.get('media_keys')
+        has_media = isinstance(keys, list) and bool(keys)
+        legacy = node.get('legacy')
+        legacy = legacy if isinstance(legacy, dict) else {}
+        for container in (node, legacy):
+            for field in ('entities', 'extended_entities'):
+                info = container.get(field)
+                if isinstance(info, dict) and isinstance(info.get('media'), list) and info['media']:
+                    has_media = True
+        if not ((isinstance(text, str) and text.strip()) or has_media):
+            return
+        identity = id(node)
+        if identity not in seen_nodes:
+            index.setdefault(tid, []).append(node)
+            seen_nodes.add(identity)
+
+    while stack:
+        payload, level = stack.pop()
+        if not isinstance(payload, dict) or id(payload) in seen_payloads:
+            continue
+        if level > 32:
+            raise RuntimeError('回复链缓存嵌套层数超过安全上限，拒绝覆盖旧 JSON')
+        inspected += 1
+        if inspected > 20000:
+            raise RuntimeError('回复链缓存节点超过安全上限，拒绝覆盖旧 JSON')
+        seen_payloads.add(id(payload))
+        inc = payload.get('includes')
+        inc = inc if isinstance(inc, dict) else {}
+        for node in inc.get('tweets', []) if isinstance(inc.get('tweets'), list) else []:
+            add_node(node)
+        pale = payload.get('_pale_fire')
+        pale = pale if isinstance(pale, dict) else {}
+        chains = pale.get('x_api_reply_chains')
+        chains = chains if isinstance(chains, dict) else {}
+        for entry in chains.values():
+            if not isinstance(entry, dict):
+                continue
+            posts = entry.get('posts')
+            if not isinstance(posts, list):
+                continue
+            for post in posts:
+                if not isinstance(post, dict):
+                    continue
+                pid = str(post.get('id') or '').strip()
+                source = post.get('payload')
+                if not (pid.isascii() and pid.isdigit() and 5 <= len(pid) <= 25 and
+                        isinstance(source, dict)):
+                    continue
+                node = core.find_tweet_node_by_id(source, pid)
+                add_node(node, pid)
+                stack.append((source, level + 1))
+    return index
+
+
+def _wtd_nested_reply_find_ancestors(core, payload, original_url, *,
+                                    limit=32, first_missing=False):
+    """Walk verified parent edges; choose matching content when IDs repeat.
+
+    The old version silently missed ancestors inside a cached ancestor's own
+    _pale_fire block. Comparing real reachable bodies fixes false updates.
+    """
+    primary = core.find_primary_tweet_node(payload, original_url)
+    if not isinstance(primary, dict):
+        return '' if first_missing else set()
+    index = _wtd_nested_reply_content_index(core, payload)
+    found = set()
+    seen = set()
+    current = primary
+    for _ in range(min(max(int(limit), 0), 32)):
+        meta = core._extract_metadata_from_node(current)
+        parents = core._get_referenced_tweet_ids(current, 'replied_to')
+        candidate = str(meta.get('in_reply_to_status_id') or '').strip()
+        if not candidate and parents:
+            candidate = str(parents[0] or '').strip()
+        if not (candidate.isascii() and candidate.isdigit() and 5 <= len(candidate) <= 25):
+            break
+        if candidate in seen:
+            break
+        seen.add(candidate)
+        expected_author = str(meta.get('in_reply_to_user_id') or '').strip()
+        expected_conversation = str(meta.get('conversation_id') or '').strip()
+        match = None
+        for node in index.get(candidate, ()):
+            parent_meta = core._extract_metadata_from_node(node)
+            actual_author = str(parent_meta.get('author_id') or '').strip()
+            actual_conversation = str(parent_meta.get('conversation_id') or '').strip()
+            if expected_author and actual_author and expected_author != actual_author:
+                continue
+            if (expected_conversation and actual_conversation and
+                    expected_conversation != actual_conversation):
+                continue
+            match = node
+            break
+        if match is None:
+            return candidate if first_missing else found
+        found.add(candidate)
+        current = match
+    return '' if first_missing else found
+# _WTD_NESTED_REPLY_CACHE_V2_END
+
+
+def _wtd_reply_real_ancestor_ids(core, payload: dict, original_url: str) -> set[str]:
+    """Verified ancestors, including existing NESTED reply-chain payloads."""
+    return _wtd_nested_reply_find_ancestors(core, payload, original_url)
+
+
+
+def _wtd_reply_descendant_cached_errors(payload: dict) -> set[tuple[str, str]]:
+    """Return (cache-entry key, actual failed tweet ID) for saved failures."""
+    entries = _wtd_reply_obj(_wtd_reply_obj(payload.get('_pale_fire')).get('x_api_reply_chains'))
+    errors: set[tuple[str, str]] = set()
+    for key, entry in entries.items():
+        err = _wtd_reply_obj(_wtd_reply_obj(entry).get('terminal_error'))
+        if _wtd_reply_string(err.get('message')).strip():
+            failed = _wtd_reply_valid_id(err.get('id')) or _wtd_reply_valid_id(key)
+            if failed:
+                errors.add((_wtd_reply_string(key), failed))
+    return errors
+
+
+def _wtd_reply_clear_resolved_cached_errors(payload: dict, verified_ids: set[str]) -> int:
+    """Remove ONLY obsolete terminal errors whose missing tweet has just been verified.
+
+    Never erase an error for an ancestor still absent from the real local data.
+    """
+    if not verified_ids:
+        return 0
+    pf = _wtd_reply_obj(payload.get('_pale_fire'))
+    chains = _wtd_reply_obj(pf.get('x_api_reply_chains'))
+    removed = 0
+    for chain_id, entry in list(chains.items()):
+        if not isinstance(entry, dict):
+            continue
+        error = _wtd_reply_obj(entry.get('terminal_error'))
+        error_id = _wtd_reply_valid_id(error.get('id'))
+        if not error_id or error_id not in verified_ids:
+            continue
+        # An empty failed lookup can be dropped; a populated chain retains posts.
+        if not _wtd_reply_sequence(entry.get('posts')):
+            del chains[chain_id]
+        else:
+            entry.pop('terminal_error', None)
+            recovery = _wtd_reply_obj(entry.get('recovery'))
+            if _wtd_reply_valid_id(recovery.get('missing_id')) == error_id:
+                entry.pop('recovery', None)
+        removed += 1
+    return removed
+
+
+def _wtd_reply_verified_update(core, old: dict, proposed: dict, url: str) -> tuple[dict, list[str], list[str]]:
+    """Only merge newly verified ancestors and resolved stale errors.
+
+    Ignore cache timestamps, failed lookups and cache-only re-fetches entirely.
+    Never replace existing includes, cache posts, or unrelated metadata.
+    """
+    old_ids = _wtd_reply_real_ancestor_ids(core, old, url)
+    candidate_ids = _wtd_reply_real_ancestor_ids(core, proposed, url)
+    candidates = candidate_ids - old_ids
+    result = deepcopy(old)
+
+    if candidates:
+        original_includes = old.get('includes')
+        source_includes = _wtd_reply_obj(proposed.get('includes'))
+        if original_includes is None:
+            result['includes'] = {}
+        elif not isinstance(original_includes, dict):
+            raise RuntimeError('includes 结构异常，拒绝修改')
+        out_inc = result['includes']
+        source_tweets = _wtd_reply_sequence(source_includes.get('tweets'))
+        old_tweets = _wtd_reply_sequence(_wtd_reply_obj(old.get('includes')).get('tweets'))
+        existing_tweet_ids = {_wtd_reply_valid_id(core._extract_metadata_from_node(t).get('tweet_id'))
+                              for t in old_tweets if isinstance(t, dict)}
+        inserted = []
+        for raw in source_tweets:
+            if not isinstance(raw, dict):
+                continue
+            tid = _wtd_reply_valid_id(core._extract_metadata_from_node(raw).get('tweet_id'))
+            if tid not in candidates or tid in existing_tweet_ids:
+                continue
+            out_inc.setdefault('tweets', []).append(deepcopy(raw))
+            existing_tweet_ids.add(tid)
+            inserted.append(raw)
+        # Preserve all old included users/media. Add only dependencies of new tweets.
+        needed_users = {_wtd_reply_valid_user_id(core._extract_metadata_from_node(t).get('author_id'))
+                        for t in inserted}
+        needed_media = set()
+        for tweet in inserted:
+            attachments = _wtd_reply_obj(tweet.get('attachments'))
+            needed_media.update(_wtd_reply_string(x) for x in _wtd_reply_sequence(attachments.get('media_keys')))
+        for field, id_field, wanted in (('users', 'id', needed_users),
+                                        ('media', 'media_key', needed_media)):
+            old_items = _wtd_reply_obj(old.get('includes')).get(field)
+            if old_items is not None and not isinstance(old_items, list):
+                raise RuntimeError(f'includes.{field} 结构异常，拒绝修改')
+            prior = {_wtd_reply_string(_wtd_reply_obj(v).get(id_field)) for v in _wtd_reply_sequence(old_items)}
+            for item in _wtd_reply_sequence(source_includes.get(field)):
+                identifier = _wtd_reply_string(_wtd_reply_obj(item).get(id_field))
+                if identifier and identifier in wanted and identifier not in prior:
+                    out_inc.setdefault(field, []).append(deepcopy(item))
+                    prior.add(identifier)
+
+        # A newly discovered ancestor may exist only inside WTD's reply-chain
+        # cache. Merge its posts without overwriting a single existing post.
+        fresh = _wtd_reply_obj(_wtd_reply_obj(proposed.get('_pale_fire')).get('x_api_reply_chains'))
+        for chain_id, entry in fresh.items():
+            if not isinstance(entry, dict) or not isinstance(entry.get('posts'), list):
+                continue
+            eligible = []
+            for raw in entry['posts']:
+                post = _wtd_reply_obj(raw)
+                pid = _wtd_reply_valid_id(post.get('id'))
+                payload = _wtd_reply_obj(post.get('payload'))
+                if pid not in candidate_ids or not payload:
+                    continue
+                node = core.find_tweet_node_by_id(payload, pid)
+                if not isinstance(node, dict) or _wtd_reply_valid_id(core._extract_metadata_from_node(node).get('tweet_id')) != pid:
+                    continue
+                safe = deepcopy(raw)
+                # Avoid recursive copies of unrelated historical caches.
+                if isinstance(safe.get('payload'), dict):
+                    safe['payload'].pop('_pale_fire', None)
+                eligible.append(safe)
+            if not eligible or not any(_wtd_reply_valid_id(p.get('id')) in candidates for p in eligible):
+                continue
+            pale = result.setdefault('_pale_fire', {})
+            if not isinstance(pale, dict):
+                raise RuntimeError('_pale_fire 结构异常，拒绝修改')
+            chains = pale.setdefault('x_api_reply_chains', {})
+            if not isinstance(chains, dict):
+                raise RuntimeError('回复链缓存结构异常，拒绝修改')
+            if chain_id not in chains:
+                # Don't preserve newly invented error statuses or timestamp churn.
+                new_entry = {'version': entry.get('version', 1),
+                             'max_depth': max(len(eligible), int(entry.get('max_depth', len(eligible)))),
+                             'posts': eligible}
+                chains[chain_id] = new_entry
+            else:
+                old_entry = chains[chain_id]
+                if not isinstance(old_entry, dict):
+                    raise RuntimeError('原有回复链条目结构异常，拒绝修改')
+                old_posts = old_entry.get('posts', [])
+                if not isinstance(old_posts, list):
+                    raise RuntimeError('原有缓存 posts 结构异常，拒绝修改')
+                seen = {_wtd_reply_valid_id(_wtd_reply_obj(post).get('id')) for post in old_posts}
+                for post in eligible:
+                    pid = _wtd_reply_valid_id(post.get('id'))
+                    if pid and pid not in seen:
+                        old_posts.append(post)
+                        seen.add(pid)
+                old_entry['max_depth'] = max(int(old_entry.get('max_depth', 0)), len(old_posts))
+
+    # Clear a failure only when its alleged missing ancestor is now PRESENT
+    # and linked in the actual response chain, not merely looked up again.
+    actual_ids = _wtd_reply_real_ancestor_ids(core, result, url)
+    gained = sorted(actual_ids-old_ids, key=int)
+    if old_ids-actual_ids:
+        raise RuntimeError('修复结果丢失已有上级内容，拒绝写回')
+    # If a candidate failed verification after the safe merge, discard it.
+    if candidates and set(gained) != candidates:
+        raise RuntimeError('新增上级内容未能通过合并后验证，拒绝写回')
+    old_errors = _wtd_reply_descendant_cached_errors(old)
+    if actual_ids:
+        _wtd_reply_clear_resolved_cached_errors(result, actual_ids)
+    new_errors = _wtd_reply_descendant_cached_errors(result)
+    cleared = sorted({tid for _, tid in old_errors-new_errors if tid in actual_ids}, key=int)
+    if not gained and not cleared:
+        return old, [], []
+    if result.get('data') != old.get('data'):
+        raise RuntimeError('主推文内容发生变化，拒绝写回')
+    # Cache-only changes never qualify. Every write must make real progress.
+    return result, gained, cleared
+
+
+def _wtd_reply_write_verified(path, original_bytes, revised):
+    """Only replace unchanged original bytes, using a unique same-directory temp.
+
+    A failed write leaves the original snapshot untouched. No .bak clutter.
+    """
+    import tempfile
+    path = Path(path)
+    if path.is_symlink():
+        raise RuntimeError('旧 JSON 是符号链接，拒绝覆写')
+    if path.read_bytes() != original_bytes:
+        raise RuntimeError('修复过程中原 JSON 发生变化，拒绝覆写')
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile('wb', prefix='.wtd-reply-', suffix='.tmp',
+                                         dir=path.parent, delete=False) as stream:
+            temp = Path(stream.name)
+            stream.write((json.dumps(revised, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
+            stream.flush()
+            os.fsync(stream.fileno())
+        if path.read_bytes() != original_bytes:
+            raise RuntimeError('写回前原 JSON 发生变化，拒绝覆写')
+        os.replace(temp, path)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+# WTD_REPLY_IDEMPOTENT_V1_END
+
+
 def repair_reply_chain_for_snapshot_record(
     record: SnapshotRecord,
     bearer_token: str,
@@ -5419,33 +5780,117 @@ def repair_reply_chain_for_snapshot_record(
     *,
     resume: bool = True,
     reply_chain_use_wayback: bool = True,
+    reply_chain_local_only: bool = False,
     x_api_access_index: Optional[dict] = None,
 ) -> Tuple[bool, bool]:
     data = load_snapshot_json(record.json_path)
     if data is None:
         return False, False
 
+    # Snapshot the original before --no-resume recomputes any caches.
+    original = deepcopy(data)
+    old_bytes = record.json_path.read_bytes()
+    if json.loads(old_bytes.decode('utf-8-sig')) != original:
+        raise RuntimeError('读取期间原 JSON 发生变化，拒绝修改')
     is_candidate = snapshot_has_reply_chain_seed(data, record.original_url, depth)
     changed: List[bool] = []
     extract_tweet_content(
         data,
         record.original_url,
-        x_bearer_token=bearer_token,
+        x_bearer_token="" if reply_chain_local_only else bearer_token,
         x_api_reply_chain_depth=depth,
         x_api_enrichment_changed=changed,
-        x_api_use_json_cache=resume,
+        x_api_use_json_cache=resume and not reply_chain_local_only,
         x_api_retry_cached_errors=True,
         reply_chain_lookup_context=ReplyChainLookupContext(
             json_dir=record.json_path.parent,
             snapshot_timestamp=record.timestamp,
-            use_wayback=reply_chain_use_wayback,
+            use_wayback=reply_chain_use_wayback and not reply_chain_local_only,
+            allow_conversation_wayback=not reply_chain_local_only,
         ),
+        allow_reply_chain_media_lookup=not reply_chain_local_only,
         x_api_access_index=x_api_access_index,
     )
-    if changed:
-        write_snapshot_json_payload(record.json_path, data)
-        return is_candidate, True
-    return is_candidate, False
+    if not changed:
+        return is_candidate, False
+    # Keep the original body and unrelated metadata byte-for-byte intact.
+    if original.get('data') != data.get('data'):
+        raise RuntimeError('修复意外修改主推文 data，拒绝写回')
+    for key in set(original) | set(data):
+        if key not in ('includes', '_pale_fire') and original.get(key) != data.get(key):
+            raise RuntimeError('修复意外改动其他顶层字段：' + key)
+    core = sys.modules[__name__]
+    revised, gained, cleared = _wtd_reply_verified_update(
+        core, original, data, record.original_url)
+    if revised == original:
+        return is_candidate, False
+    _wtd_reply_write_verified(record.json_path, old_bytes, revised)
+    return is_candidate, True
+
+
+# _WTD_REPAIR_FAILURE_REPORT_V1_BEGIN
+# Diagnostic-only data. Existing repair algorithms and return signatures are unchanged.
+_WTD_REPAIR_FAILURE_REPORT_V1 = True
+_wtd_repair_failure_details = {'reply': [], 'quote': []}
+
+
+def _wtd_repair_failure_entry(record, exc):
+    import traceback
+    path = Path(record.json_path)
+    frames = traceback.extract_tb(exc.__traceback__)
+    last = frames[-1] if frames else None
+    where = (f'{Path(last.filename).name}:{last.lineno} ({last.name})'
+             if last else '(unknown)')
+    return {
+        'id': snapshot_record_tweet_id(record),
+        'file': path.name,
+        'error': f'{type(exc).__name__}: {exc}',
+        'where': where,
+        'traceback': ''.join(traceback.format_exception(exc)),
+    }
+
+
+def _wtd_print_repair_failures(kind, archive_dir, *, save=True):
+    """Print end-of-stage error details; leave missing references out of failed."""
+    records = sorted(_wtd_repair_failure_details.get(kind, []),
+                     key=lambda r: (r['id'], r['file']))
+    title = '上级回复链' if kind == 'reply' else '引用推文'
+    print('\n' + '=' * 16 + f' {title}修复失败报告 ' + '=' * 16, flush=True)
+    print(f'本次程序异常：{len(records)} 份 JSON。', flush=True)
+    if not records:
+        print('无程序异常。Wayback/API 找不到的推文不计入此项。', flush=True)
+        print('=' * 51, flush=True)
+        return
+    report = [f'{title}修复失败报告', f'本次异常 JSON：{len(records)} 份',
+              '说明：只有程序异常算 failed；普通缺失引用/上级不在此列。', '']
+    for number, item in enumerate(records, 1):
+        lines = [f'[{number}] 推文 ID：{item["id"]}',
+                 f'  JSON：{item["file"]}',
+                 f'  异常：{item["error"]}',
+                 f'  位置：{item["where"]}']
+        print('\n'.join(lines), flush=True)
+        report.extend(lines)
+        report.append('  完整异常堆栈：')
+        report.extend('    ' + line for line in item['traceback'].rstrip().splitlines())
+        report.append('')
+    if save:
+        from datetime import datetime
+        directory = Path(archive_dir)
+        filename = ('reply_chain_failed_' if kind == 'reply' else 'quote_failed_')
+        filename += datetime.now().strftime('%Y%m%d_%H%M%S_%f') + '.txt'
+        path = directory / filename
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            # An exclusive create never overwrites an existing report.
+            with path.open('x', encoding='utf-8', newline='\n') as output:
+                output.write('\n'.join(report) + '\n')
+            print(f'失败详情已保存：{path}', flush=True)
+        except OSError as exc:
+            print(f'报告文件保存失败（控制台记录不受影响）：{type(exc).__name__}: {exc}', flush=True)
+    else:
+        print('只读扫描模式：仅打印报告，不写入文件。', flush=True)
+    print('=' * 51, flush=True)
+# _WTD_REPAIR_FAILURE_REPORT_V1_END
 
 
 def repair_reply_chains_from_snapshot_records(
@@ -5457,8 +5902,10 @@ def repair_reply_chains_from_snapshot_records(
     resume: bool = True,
     reverse_resume: bool = False,
     reply_chain_use_wayback: bool = True,
+    reply_chain_local_only: bool = False,
     x_api_access_index: Optional[dict] = None,
 ) -> Tuple[int, int, int, int]:
+    _wtd_repair_failure_details["reply"] = []
     repair_records = [
         record
         for record in order_snapshot_records_for_resume(records, resume=resume, reverse_resume=reverse_resume)
@@ -5485,6 +5932,7 @@ def repair_reply_chains_from_snapshot_records(
                 depth,
                 resume=resume,
                 reply_chain_use_wayback=reply_chain_use_wayback,
+                reply_chain_local_only=reply_chain_local_only,
                 x_api_access_index=x_api_access_index,
             )
             pending[future] = record
@@ -5493,12 +5941,14 @@ def repair_reply_chains_from_snapshot_records(
         while pending:
             done, _ = wait(pending, return_when=FIRST_COMPLETED)
             for future in done:
-                pending.pop(future)
+                record = pending.pop(future)
                 checked_count += 1
                 try:
                     is_candidate, changed = future.result()
-                except Exception:
+                except Exception as exc:
                     failed_count += 1
+                    _wtd_repair_failure_details["reply"].append(
+                        _wtd_repair_failure_entry(record, exc))
                     is_candidate = False
                     changed = False
 
@@ -5516,6 +5966,7 @@ def repair_reply_chains_from_snapshot_records(
                     depth,
                     resume=resume,
                     reply_chain_use_wayback=reply_chain_use_wayback,
+                    reply_chain_local_only=reply_chain_local_only,
                     x_api_access_index=x_api_access_index,
                 )
                 pending[future] = record
@@ -7886,7 +8337,7 @@ def should_load_x_api_auths(args: argparse.Namespace) -> bool:
         or args.repair_reply_chain_depth
         or args.x_api_timeline
         or args.x_api_conversations
-        or (args.repair_quote_depth and not args.quote_local_only)
+        or args.repair_quote_depth
     )
 
 
@@ -8138,6 +8589,7 @@ def repair_quotes_from_snapshot_records(core, records, *, json_dir: Path | None 
     """
     if not 1 <= depth <= 16:
         raise ValueError('quote depth must be 1..16')
+    _wtd_repair_failure_details["quote"] = []
     counts = Counter()
     # Build local index before modifications; reject files outside the archive JSON folder.
     archive_json_dir = Path(json_dir).resolve() if json_dir is not None else (Path(records[0].json_path).parent.resolve() if records else None)
@@ -8242,11 +8694,16 @@ def repair_quotes_from_snapshot_records(core, records, *, json_dir: Path | None 
                 print(f'引用修复：已检查 {counts["checked"]} 份 JSON，成功补回引用推文 {recovered} 条，仍缺 {counts["missing"]} 条。', flush=True)
         except Exception as exc:
             counts['errors'] += 1
-            print(f'警告：{path.name} 引用修复跳过：{type(exc).__name__}: {exc}', flush=True)
+            _wtd_repair_failure_details['quote'].append(
+                _wtd_repair_failure_entry(record, exc))
     return counts
 
 # WTD_QUOTE_REPAIR_INLINE_V2_END
 
+
+# _WTD_UNIFIED_LOCAL_ONLY_V2_BEGIN
+_WTD_UNIFIED_LOCAL_ONLY_V2 = True
+# _WTD_UNIFIED_LOCAL_ONLY_V2_END
 
 def parse_args() -> argparse.Namespace:
     raw_argv = sys.argv[1:]
@@ -8420,10 +8877,14 @@ def parse_args() -> argparse.Namespace:
         help="Read-only quote repair; may query Wayback and X API (API requests may be billed), but never writes archive files.",
     )
     parser.add_argument(
-        "--quote-local-only", action="store_true",
-        help="Only search local JSON for quoted tweets; do not query Wayback or X API.",
+        "--local-only", action="store_true",
+        help="For --repair-reply-chain-depth or --repair-quote-depth: use only local JSON and local caches; never query Wayback or X API.",
     )
     args = parser.parse_args()
+    if args.local_only and not (args.repair_reply_chain_depth or args.repair_quote_depth):
+        parser.error("--local-only requires --repair-reply-chain-depth or --repair-quote-depth")
+    if args.local_only and args.x_api_only:
+        parser.error("--local-only and --x-api-only cannot be combined")
     args.x_api_reply_chain_depth_explicit = cli_option_was_supplied(raw_argv, "--x-api-reply-chain-depth")
     args.env_files = args.env_file or [".env"]
     args.env_file = args.env_files[0]
@@ -8453,21 +8914,19 @@ def parse_args() -> argparse.Namespace:
         parser.error("--x-api-only only applies with X API reply-chain/quote lookup or repair, --x-api-timeline, --x-api-conversations, or --repair-media")
     if args.quote_repair_scan and not args.repair_quote_depth:
         parser.error("--quote-repair-scan requires --repair-quote-depth")
-    if args.quote_local_only and not args.repair_quote_depth:
-        parser.error("--quote-local-only requires --repair-quote-depth")
     if args.repair_quote_depth is not None and not 1 <= args.repair_quote_depth <= 16:
         parser.error("--repair-quote-depth must be between 1 and 16")
     if args.repair_quote_depth and args.x_api_reply_chain_depth:
         parser.error("Quote repair mode cannot also run reply-chain HTML rendering")
     if args.repair_quote_depth and args.x_api_timeline:
         parser.error("Quote repair cannot be combined with X API timeline mode")
-    if args.repair_quote_depth and args.x_api_only and args.quote_local_only:
-        parser.error("--quote-local-only cannot be combined with --x-api-only")
     return args
 
 
 def main():
     args = parse_args()
+    if args.local_only:
+        print("LOCAL ONLY: 仅查本地 JSON/回复链缓存；不会调用 Wayback 或 X API。", flush=True)
     load_env_file(Path(args.env_file))
     x_api_min_interval = (
         args.x_api_min_interval
@@ -8492,7 +8951,7 @@ def main():
             f"final media policy {effort_settings.final_media_policy.name}.",
             flush=True,
         )
-    if should_load_x_api_auths(args):
+    if should_load_x_api_auths(args) and not args.local_only:
         x_api_auths = get_x_api_auths_from_env_files(args.env_files, args.x_bearer_token_env)
         if not x_api_auths:
             fallback_auth = get_x_api_auth(args.x_bearer_token_env)
@@ -8517,14 +8976,14 @@ def main():
                 f"{fallback_detail}",
                 flush=True,
             )
-    if args.repair_quote_depth and not args.quote_local_only:
+    if args.repair_quote_depth and not args.local_only:
         auth_description = "; ".join(auth.describe() for auth in x_api_auths) if x_api_auths else "no X API credentials"
         print(
             f"X API quote repair fallback: depth {args.repair_quote_depth}, "
             f"min interval {X_API_MIN_INTERVAL_SECONDS:g}s ({auth_description}).",
             flush=True,
         )
-    if args.repair_reply_chain_depth:
+    if args.repair_reply_chain_depth and not args.local_only:
         auth_description = "; ".join(auth.describe() for auth in x_api_auths) if x_api_auths else "no X API credentials"
         print(
             f"X API reply-chain repair is enabled to depth {args.repair_reply_chain_depth}, "
@@ -8575,7 +9034,7 @@ def main():
                 available_records, resume=resume, reverse_resume=args.reverse_resume)
             stats = repair_quotes_from_snapshot_records(
                 sys.modules[__name__], ordered, json_dir=json_dir, depth=args.repair_quote_depth,
-                scan=args.quote_repair_scan, local_only=args.quote_local_only,
+                scan=args.quote_repair_scan, local_only=args.local_only,
                 x_api_auth=x_bearer_token, x_api_access_index=x_api_access_index,
                 use_wayback=not args.x_api_only)
             if stats['x_api_queries'] and not args.quote_repair_scan:
@@ -8591,6 +9050,8 @@ def main():
                    if args.quote_repair_scan else f"Updated {stats['updated']} JSON files."))
             if not args.quote_repair_scan and stats['updated']:
                 print('引用上下文已更新；运行 --html-from-json 可下载媒体并重新生成 HTML。')
+            _wtd_print_repair_failures('quote', output_path.parent,
+                                       save=not args.quote_repair_scan)
             if stats['errors']:
                 raise SystemExit(3)
             return
@@ -8660,10 +9121,12 @@ def main():
                 args.workers,
                 resume=resume,
                 reverse_resume=args.reverse_resume,
-                reply_chain_use_wayback=not args.x_api_only,
+                reply_chain_use_wayback=not (args.x_api_only or args.local_only),
+                reply_chain_local_only=args.local_only,
                 x_api_access_index=x_api_access_index,
             )
-            write_x_api_access_index(asset_dir, x_api_access_index)
+            if not args.local_only:
+                write_x_api_access_index(asset_dir, x_api_access_index)
             print(f"JSON snapshots checked: {total_records}")
             print(f"Reply-chain candidates: {candidate_count}")
             print(f"JSON snapshots updated: {updated_count}")
@@ -8671,6 +9134,7 @@ def main():
             print("Finished reply-chain repair stage.")
             print(f"  - {json_dir}")
             print(f"  - {x_api_access_index_path(asset_dir)}")
+            _wtd_print_repair_failures("reply", output_path.parent)
             return
         else:
             print(f"Found {len(available_records)} local JSON snapshots. Rendering HTML...")

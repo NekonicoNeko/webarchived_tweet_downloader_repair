@@ -3009,77 +3009,142 @@ def check_post_repair_support(core) -> None:
 
 # --- v31: report actual reply-content recovery separately from cache-only rewrites ---
 
-def _reply_stage_real_ancestor_ids(core, payload: dict, original_url: str) -> set[str]:
-    """Find content-bearing ancestors reachable from the saved tweet's reply chain.
+# _WTD_NESTED_REPLY_CACHE_V2_BEGIN
+_WTD_NESTED_REPLY_CACHE_V2 = True
 
-    Reporting only: don't mistake a reference ID, an unrelated quoted tweet,
-    or a failed cache lookup for actual recovered ancestor content.
+
+def _wtd_nested_reply_content_index(core, root: dict) -> dict:
+    """Index real tweet bodies in includes and recursively embedded reply caches.
+
+    Unlike the old one-level scanner, this sees C in A -> B -> C when C is
+    preserved inside B's cached payload. Parent-edge validation happens in the
+    caller; a bare referenced ID is never accepted as a recovered body.
+    """
+    if not isinstance(root, dict):
+        return {}
+    index = {}
+    seen_nodes = set()
+    seen_payloads = set()
+    stack = [(root, 0)]
+    inspected = 0
+
+    def add_node(node, expected_id=''):
+        if not isinstance(node, dict):
+            return
+        meta = core._extract_metadata_from_node(node)
+        tid = str(meta.get('tweet_id') or '').strip()
+        if not (tid.isascii() and tid.isdigit() and 5 <= len(tid) <= 25):
+            return
+        if expected_id and tid != expected_id:
+            return
+        text = core._extract_tweet_text_from_node(node)
+        attachments = node.get('attachments')
+        attachments = attachments if isinstance(attachments, dict) else {}
+        keys = attachments.get('media_keys')
+        has_media = isinstance(keys, list) and bool(keys)
+        legacy = node.get('legacy')
+        legacy = legacy if isinstance(legacy, dict) else {}
+        for container in (node, legacy):
+            for field in ('entities', 'extended_entities'):
+                info = container.get(field)
+                if isinstance(info, dict) and isinstance(info.get('media'), list) and info['media']:
+                    has_media = True
+        if not ((isinstance(text, str) and text.strip()) or has_media):
+            return
+        identity = id(node)
+        if identity not in seen_nodes:
+            index.setdefault(tid, []).append(node)
+            seen_nodes.add(identity)
+
+    while stack:
+        payload, level = stack.pop()
+        if not isinstance(payload, dict) or id(payload) in seen_payloads:
+            continue
+        if level > 32:
+            raise RuntimeError('回复链缓存嵌套层数超过安全上限，拒绝覆盖旧 JSON')
+        inspected += 1
+        if inspected > 20000:
+            raise RuntimeError('回复链缓存节点超过安全上限，拒绝覆盖旧 JSON')
+        seen_payloads.add(id(payload))
+        inc = payload.get('includes')
+        inc = inc if isinstance(inc, dict) else {}
+        for node in inc.get('tweets', []) if isinstance(inc.get('tweets'), list) else []:
+            add_node(node)
+        pale = payload.get('_pale_fire')
+        pale = pale if isinstance(pale, dict) else {}
+        chains = pale.get('x_api_reply_chains')
+        chains = chains if isinstance(chains, dict) else {}
+        for entry in chains.values():
+            if not isinstance(entry, dict):
+                continue
+            posts = entry.get('posts')
+            if not isinstance(posts, list):
+                continue
+            for post in posts:
+                if not isinstance(post, dict):
+                    continue
+                pid = str(post.get('id') or '').strip()
+                source = post.get('payload')
+                if not (pid.isascii() and pid.isdigit() and 5 <= len(pid) <= 25 and
+                        isinstance(source, dict)):
+                    continue
+                node = core.find_tweet_node_by_id(source, pid)
+                add_node(node, pid)
+                stack.append((source, level + 1))
+    return index
+
+
+def _wtd_nested_reply_find_ancestors(core, payload, original_url, *,
+                                    limit=32, first_missing=False):
+    """Walk verified parent edges; choose matching content when IDs repeat.
+
+    The old version silently missed ancestors inside a cached ancestor's own
+    _pale_fire block. Comparing real reachable bodies fixes false updates.
     """
     primary = core.find_primary_tweet_node(payload, original_url)
     if not isinstance(primary, dict):
-        return set()
-    included = obj(payload.get('includes'))
-    by_id: dict[str, dict] = {}
-
-    def add_node(node: dict, required_id: str = '') -> None:
-        if not isinstance(node, dict):
-            return
-        metadata = core._extract_metadata_from_node(node)
-        tid = valid_id(metadata.get('tweet_id'))
-        if not tid or (required_id and tid != required_id):
-            return
-        text = core._extract_tweet_text_from_node(node)
-        attachments = obj(node.get('attachments'))
-        legacy = obj(node.get('legacy'))
-        has_media = bool(sequence(attachments.get('media_keys')))
-        for container in (node, legacy):
-            has_media = has_media or any(
-                bool(sequence(obj(container.get(field)).get('media')))
-                for field in ('entities', 'extended_entities'))
-        if not (isinstance(text, str) and text.strip()) and not has_media:
-            return
-        by_id.setdefault(tid, node)
-
-    for node in sequence(included.get('tweets')):
-        add_node(node)
-    chains = obj(obj(payload.get('_pale_fire')).get('x_api_reply_chains'))
-    for entry in chains.values():
-        for item in sequence(obj(entry).get('posts')):
-            post = obj(item)
-            post_id = valid_id(post.get('id'))
-            source = obj(post.get('payload'))
-            if not post_id or not source:
-                continue
-            node = core.find_tweet_node_by_id(source, post_id)
-            add_node(node, post_id)
-
-    # Follow the actual ancestry rather than counting every included/cached ID.
-    current = primary
-    seen = set()
+        return '' if first_missing else set()
+    index = _wtd_nested_reply_content_index(core, payload)
     found = set()
-    for _ in range(32):
-        metadata = core._extract_metadata_from_node(current)
+    seen = set()
+    current = primary
+    for _ in range(min(max(int(limit), 0), 32)):
+        meta = core._extract_metadata_from_node(current)
         parents = core._get_referenced_tweet_ids(current, 'replied_to')
-        parent_id = valid_id(metadata.get('in_reply_to_status_id')) or (
-            valid_id(parents[0]) if parents else '')
-        if not parent_id or parent_id in seen:
+        candidate = str(meta.get('in_reply_to_status_id') or '').strip()
+        if not candidate and parents:
+            candidate = str(parents[0] or '').strip()
+        if not (candidate.isascii() and candidate.isdigit() and 5 <= len(candidate) <= 25):
             break
-        seen.add(parent_id)
-        parent = by_id.get(parent_id)
-        if parent is None:
+        if candidate in seen:
             break
-        parent_meta = core._extract_metadata_from_node(parent)
-        expected_user = valid_user_id(metadata.get('in_reply_to_user_id'))
-        actual_user = valid_user_id(parent_meta.get('author_id'))
-        if expected_user and actual_user and expected_user != actual_user:
+        seen.add(candidate)
+        expected_author = str(meta.get('in_reply_to_user_id') or '').strip()
+        expected_conversation = str(meta.get('conversation_id') or '').strip()
+        match = None
+        for node in index.get(candidate, ()):
+            parent_meta = core._extract_metadata_from_node(node)
+            actual_author = str(parent_meta.get('author_id') or '').strip()
+            actual_conversation = str(parent_meta.get('conversation_id') or '').strip()
+            if expected_author and actual_author and expected_author != actual_author:
+                continue
+            if (expected_conversation and actual_conversation and
+                    expected_conversation != actual_conversation):
+                continue
+            match = node
             break
-        conversation = valid_id(metadata.get('conversation_id'))
-        parent_conversation = valid_id(parent_meta.get('conversation_id'))
-        if conversation and parent_conversation and conversation != parent_conversation:
-            break
-        found.add(parent_id)
-        current = parent
-    return found
+        if match is None:
+            return candidate if first_missing else found
+        found.add(candidate)
+        current = match
+    return '' if first_missing else found
+# _WTD_NESTED_REPLY_CACHE_V2_END
+
+
+def _reply_stage_real_ancestor_ids(core, payload: dict, original_url: str) -> set[str]:
+    """Verified ancestors; nested caches already recovered count as present."""
+    return _wtd_nested_reply_find_ancestors(core, payload, original_url)
+
 
 
 def _reply_stage_change_summary(core, before: dict, after: dict,
@@ -3135,66 +3200,10 @@ def _reply_recovery_source(proposed: dict, tweet_id: str) -> str:
 
 
 def _missing_reply_ancestor_id(core, payload: dict, url: str, depth: int = 8) -> str:
-    """First unresolved verified reply-parent ID within the requested depth.
+    """First truly absent ancestor (embedded reply-cache bodies count as present)."""
+    return _wtd_nested_reply_find_ancestors(
+        core, payload, url, limit=depth, first_missing=True)
 
-    Report-only. A reference is not counted as recovered unless its actual
-    ancestor content is available; legacy nodes and media-only tweets count.
-    """
-    primary = core.find_primary_tweet_node(payload, url)
-    if not isinstance(primary, dict):
-        return ''
-    by_id = {}
-
-    def add_node(node: dict, required_id: str = '') -> None:
-        if not isinstance(node, dict):
-            return
-        tid = valid_id(core._extract_metadata_from_node(node).get('tweet_id'))
-        if not tid or (required_id and tid != required_id):
-            return
-        text = core._extract_tweet_text_from_node(node)
-        legacy = obj(node.get('legacy'))
-        has_media = bool(sequence(obj(node.get('attachments')).get('media_keys')))
-        for container in (node, legacy):
-            for field in ('entities', 'extended_entities'):
-                has_media = has_media or bool(sequence(obj(container.get(field)).get('media')))
-        if (isinstance(text, str) and text.strip()) or has_media:
-            by_id.setdefault(tid, node)
-
-    for node in sequence(obj(payload.get('includes')).get('tweets')):
-        add_node(node)
-    chains = obj(obj(payload.get('_pale_fire')).get('x_api_reply_chains'))
-    for entry in chains.values():
-        for raw in sequence(obj(entry).get('posts')):
-            post = obj(raw)
-            pid = valid_id(post.get('id'))
-            context = obj(post.get('payload'))
-            if not pid or not context:
-                continue
-            add_node(core.find_tweet_node_by_id(context, pid), pid)
-
-    current = primary
-    seen = set()
-    for _ in range(min(max(depth, 0), 32)):
-        meta = core._extract_metadata_from_node(current)
-        refs = core._get_referenced_tweet_ids(current, 'replied_to')
-        pid = valid_id(meta.get('in_reply_to_status_id')) or (valid_id(refs[0]) if refs else '')
-        if not pid or pid in seen:
-            return ''
-        seen.add(pid)
-        parent = by_id.get(pid)
-        if parent is None:
-            return pid
-        pmeta = core._extract_metadata_from_node(parent)
-        expected_author = valid_user_id(meta.get('in_reply_to_user_id'))
-        actual_author = valid_user_id(pmeta.get('author_id'))
-        if expected_author and actual_author and expected_author != actual_author:
-            return pid
-        convo = valid_id(meta.get('conversation_id'))
-        parent_convo = valid_id(pmeta.get('conversation_id'))
-        if convo and parent_convo and convo != parent_convo:
-            return pid
-        current = parent
-    return ''
 
 
 def print_reply_stage_repair_report(details: list[dict], updated: int,
