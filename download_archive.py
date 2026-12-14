@@ -5621,128 +5621,174 @@ def _wtd_reply_clear_resolved_cached_errors(payload: dict, verified_ids: set[str
     return removed
 
 
-def _wtd_reply_verified_update(core, old: dict, proposed: dict, url: str) -> tuple[dict, list[str], list[str]]:
-    """Only merge newly verified ancestors and resolved stale errors.
+# _WTD_REPLY_IDEMPOTENT_V2_BEGIN
+_WTD_REPLY_IDEMPOTENT_V2 = True
 
-    Ignore cache timestamps, failed lookups and cache-only re-fetches entirely.
-    Never replace existing includes, cache posts, or unrelated metadata.
+
+def _wtd_reply_v2_verified_nodes(core, payload: dict, url: str) -> list:
+    """Return (tweet_id, real tweet node, source payload) along one valid parent chain.
+
+    Only content-bearing nodes already accepted by the installed nested-cache
+    validator are eligible. A bare ID or wrong cached post ID is never enough.
+    """
+    if not isinstance(payload, dict):
+        return []
+    primary = core.find_primary_tweet_node(payload, url)
+    if not isinstance(primary, dict):
+        return []
+    by_id = _wtd_nested_reply_content_index(core, payload)
+    allowed_nodes = {id(node) for nodes in by_id.values() for node in nodes}
+    origins = {}
+    seen_payloads = set()
+    stack = [(payload, 0)]
+    visited = 0
+    while stack:
+        source, level = stack.pop()
+        if not isinstance(source, dict) or id(source) in seen_payloads:
+            continue
+        if level > 32:
+            raise RuntimeError('嵌套缓存超过安全深度，拒绝写回')
+        visited += 1
+        if visited > 20000:
+            raise RuntimeError('嵌套缓存超过安全数量，拒绝写回')
+        seen_payloads.add(id(source))
+        includes = _wtd_reply_obj(source.get('includes'))
+        for node in _wtd_reply_sequence(includes.get('tweets')):
+            if isinstance(node, dict) and id(node) in allowed_nodes:
+                origins.setdefault(id(node), source)
+        chains = _wtd_reply_obj(_wtd_reply_obj(source.get('_pale_fire')).get('x_api_reply_chains'))
+        for entry in chains.values():
+            for post in _wtd_reply_sequence(_wtd_reply_obj(entry).get('posts')):
+                post = _wtd_reply_obj(post)
+                pid = _wtd_reply_valid_id(post.get('id'))
+                nested = _wtd_reply_obj(post.get('payload'))
+                if not pid or not nested:
+                    continue
+                node = core.find_tweet_node_by_id(nested, pid)
+                if isinstance(node, dict) and id(node) in allowed_nodes:
+                    origins.setdefault(id(node), nested)
+                stack.append((nested, level + 1))
+    out = []
+    current = primary
+    seen = set()
+    for _ in range(32):
+        meta = core._extract_metadata_from_node(current)
+        parents = core._get_referenced_tweet_ids(current, 'replied_to')
+        parent_id = _wtd_reply_valid_id(meta.get('in_reply_to_status_id')) or (
+            _wtd_reply_valid_id(parents[0]) if parents else '')
+        if not parent_id or parent_id in seen:
+            break
+        seen.add(parent_id)
+        expected_author = _wtd_reply_valid_user_id(meta.get('in_reply_to_user_id'))
+        expected_conversation = _wtd_reply_valid_id(meta.get('conversation_id'))
+        selected = None
+        for node in by_id.get(parent_id, ()):
+            parent_meta = core._extract_metadata_from_node(node)
+            actual_author = _wtd_reply_valid_user_id(parent_meta.get('author_id'))
+            actual_conversation = _wtd_reply_valid_id(parent_meta.get('conversation_id'))
+            if expected_author and actual_author and expected_author != actual_author:
+                continue
+            if expected_conversation and actual_conversation and expected_conversation != actual_conversation:
+                continue
+            selected = node
+            break
+        if selected is None:
+            break
+        out.append((parent_id, selected, origins.get(id(selected), payload)))
+        current = selected
+    return out
+
+
+def _wtd_reply_verified_update(core, old: dict, proposed: dict, url: str) -> tuple[dict, list[str], list[str]]:
+    """Merge only *actually missing* verified ancestors, then resolve stale errors.
+
+    No cache timestamps, repeated Wayback fetches, new negative lookups, or
+    secondary placement of an already nested ancestor are stored. New ancestor
+    bodies are materialized in includes.tweets to make future reads stable.
     """
     old_ids = _wtd_reply_real_ancestor_ids(core, old, url)
-    candidate_ids = _wtd_reply_real_ancestor_ids(core, proposed, url)
-    candidates = candidate_ids - old_ids
-    result = deepcopy(old)
-
-    if candidates:
-        original_includes = old.get('includes')
-        source_includes = _wtd_reply_obj(proposed.get('includes'))
-        if original_includes is None:
-            result['includes'] = {}
-        elif not isinstance(original_includes, dict):
-            raise RuntimeError('includes 结构异常，拒绝修改')
-        out_inc = result['includes']
-        source_tweets = _wtd_reply_sequence(source_includes.get('tweets'))
-        old_tweets = _wtd_reply_sequence(_wtd_reply_obj(old.get('includes')).get('tweets'))
-        existing_tweet_ids = {_wtd_reply_valid_id(core._extract_metadata_from_node(t).get('tweet_id'))
-                              for t in old_tweets if isinstance(t, dict)}
-        inserted = []
-        for raw in source_tweets:
-            if not isinstance(raw, dict):
-                continue
-            tid = _wtd_reply_valid_id(core._extract_metadata_from_node(raw).get('tweet_id'))
-            if tid not in candidates or tid in existing_tweet_ids:
-                continue
-            out_inc.setdefault('tweets', []).append(deepcopy(raw))
-            existing_tweet_ids.add(tid)
-            inserted.append(raw)
-        # Preserve all old included users/media. Add only dependencies of new tweets.
-        needed_users = {_wtd_reply_valid_user_id(core._extract_metadata_from_node(t).get('author_id'))
-                        for t in inserted}
-        needed_media = set()
-        for tweet in inserted:
-            attachments = _wtd_reply_obj(tweet.get('attachments'))
-            needed_media.update(_wtd_reply_string(x) for x in _wtd_reply_sequence(attachments.get('media_keys')))
-        for field, id_field, wanted in (('users', 'id', needed_users),
-                                        ('media', 'media_key', needed_media)):
-            old_items = _wtd_reply_obj(old.get('includes')).get(field)
-            if old_items is not None and not isinstance(old_items, list):
-                raise RuntimeError(f'includes.{field} 结构异常，拒绝修改')
-            prior = {_wtd_reply_string(_wtd_reply_obj(v).get(id_field)) for v in _wtd_reply_sequence(old_items)}
-            for item in _wtd_reply_sequence(source_includes.get(field)):
-                identifier = _wtd_reply_string(_wtd_reply_obj(item).get(id_field))
-                if identifier and identifier in wanted and identifier not in prior:
-                    out_inc.setdefault(field, []).append(deepcopy(item))
-                    prior.add(identifier)
-
-        # A newly discovered ancestor may exist only inside WTD's reply-chain
-        # cache. Merge its posts without overwriting a single existing post.
-        fresh = _wtd_reply_obj(_wtd_reply_obj(proposed.get('_pale_fire')).get('x_api_reply_chains'))
-        for chain_id, entry in fresh.items():
-            if not isinstance(entry, dict) or not isinstance(entry.get('posts'), list):
-                continue
-            eligible = []
-            for raw in entry['posts']:
-                post = _wtd_reply_obj(raw)
-                pid = _wtd_reply_valid_id(post.get('id'))
-                payload = _wtd_reply_obj(post.get('payload'))
-                if pid not in candidate_ids or not payload:
-                    continue
-                node = core.find_tweet_node_by_id(payload, pid)
-                if not isinstance(node, dict) or _wtd_reply_valid_id(core._extract_metadata_from_node(node).get('tweet_id')) != pid:
-                    continue
-                safe = deepcopy(raw)
-                # Avoid recursive copies of unrelated historical caches.
-                if isinstance(safe.get('payload'), dict):
-                    safe['payload'].pop('_pale_fire', None)
-                eligible.append(safe)
-            if not eligible or not any(_wtd_reply_valid_id(p.get('id')) in candidates for p in eligible):
-                continue
-            pale = result.setdefault('_pale_fire', {})
-            if not isinstance(pale, dict):
-                raise RuntimeError('_pale_fire 结构异常，拒绝修改')
-            chains = pale.setdefault('x_api_reply_chains', {})
-            if not isinstance(chains, dict):
-                raise RuntimeError('回复链缓存结构异常，拒绝修改')
-            if chain_id not in chains:
-                # Don't preserve newly invented error statuses or timestamp churn.
-                new_entry = {'version': entry.get('version', 1),
-                             'max_depth': max(len(eligible), int(entry.get('max_depth', len(eligible)))),
-                             'posts': eligible}
-                chains[chain_id] = new_entry
-            else:
-                old_entry = chains[chain_id]
-                if not isinstance(old_entry, dict):
-                    raise RuntimeError('原有回复链条目结构异常，拒绝修改')
-                old_posts = old_entry.get('posts', [])
-                if not isinstance(old_posts, list):
-                    raise RuntimeError('原有缓存 posts 结构异常，拒绝修改')
-                seen = {_wtd_reply_valid_id(_wtd_reply_obj(post).get('id')) for post in old_posts}
-                for post in eligible:
-                    pid = _wtd_reply_valid_id(post.get('id'))
-                    if pid and pid not in seen:
-                        old_posts.append(post)
-                        seen.add(pid)
-                old_entry['max_depth'] = max(int(old_entry.get('max_depth', 0)), len(old_posts))
-
-    # Clear a failure only when its alleged missing ancestor is now PRESENT
-    # and linked in the actual response chain, not merely looked up again.
-    actual_ids = _wtd_reply_real_ancestor_ids(core, result, url)
-    gained = sorted(actual_ids-old_ids, key=int)
-    if old_ids-actual_ids:
-        raise RuntimeError('修复结果丢失已有上级内容，拒绝写回')
-    # If a candidate failed verification after the safe merge, discard it.
-    if candidates and set(gained) != candidates:
-        raise RuntimeError('新增上级内容未能通过合并后验证，拒绝写回')
+    proposed_ids = _wtd_reply_real_ancestor_ids(core, proposed, url)
+    candidates = proposed_ids - old_ids
     old_errors = _wtd_reply_descendant_cached_errors(old)
+    # Don't even clone for the common no-change case.
+    if not candidates and not any(error_id in old_ids for _, error_id in old_errors):
+        return old, [], []
+    result = deepcopy(old)
+    if candidates:
+        selected_path = _wtd_reply_v2_verified_nodes(core, proposed, url)
+        selected_ids = {tweet_id for tweet_id, _, _ in selected_path}
+        if selected_ids != proposed_ids:
+            raise RuntimeError('新增上级候选与实际有效回复链不一致，拒绝写回')
+        existing_inc = old.get('includes')
+        if existing_inc is not None and not isinstance(existing_inc, dict):
+            raise RuntimeError('includes 结构异常，拒绝写回')
+        if existing_inc is None:
+            result['includes'] = {}
+        target_inc = result['includes']
+        existing_tweets = target_inc.get('tweets')
+        if existing_tweets is not None and not isinstance(existing_tweets, list):
+            raise RuntimeError('includes.tweets 结构异常，拒绝写回')
+        existing_ids = {
+            _wtd_reply_valid_id(core._extract_metadata_from_node(node).get('tweet_id'))
+            for node in _wtd_reply_sequence(existing_tweets) if isinstance(node, dict)
+        }
+        # Collect dependencies from the SAME payload as the matched tweet;
+        # never overwrite an existing user's historical profile/media record.
+        needed = {'users': {}, 'media': {}}
+        for tweet_id, node, source in selected_path:
+            if tweet_id not in candidates:
+                continue
+            if tweet_id in existing_ids:
+                # It might have been present but unreachable until a nearer
+                # ancestor was added. Preserve the old body; post-merge chain
+                # validation below will reject an actually incompatible copy.
+                continue
+            target_inc.setdefault('tweets', []).append(deepcopy(node))
+            existing_ids.add(tweet_id)
+            author_id = _wtd_reply_valid_user_id(core._extract_metadata_from_node(node).get('author_id'))
+            media_keys = {
+                _wtd_reply_string(key) for key in
+                _wtd_reply_sequence(_wtd_reply_obj(node.get('attachments')).get('media_keys'))
+            }
+            source_inc = _wtd_reply_obj(source.get('includes'))
+            for user in _wtd_reply_sequence(source_inc.get('users')):
+                uid = _wtd_reply_valid_user_id(_wtd_reply_obj(user).get('id'))
+                if uid and uid == author_id:
+                    needed['users'].setdefault(uid, deepcopy(user))
+            for media in _wtd_reply_sequence(source_inc.get('media')):
+                media_key = _wtd_reply_string(_wtd_reply_obj(media).get('media_key'))
+                if media_key and media_key in media_keys:
+                    needed['media'].setdefault(media_key, deepcopy(media))
+        for field, id_field in (('users', 'id'), ('media', 'media_key')):
+            existing = target_inc.get(field)
+            if existing is not None and not isinstance(existing, list):
+                raise RuntimeError('includes.' + field + ' 结构异常，拒绝写回')
+            known = {
+                _wtd_reply_string(_wtd_reply_obj(v).get(id_field))
+                for v in _wtd_reply_sequence(existing)
+            }
+            for identifier, value in needed[field].items():
+                if identifier not in known:
+                    target_inc.setdefault(field, []).append(value)
+                    known.add(identifier)
+    actual_ids = _wtd_reply_real_ancestor_ids(core, result, url)
+    if old_ids - actual_ids:
+        raise RuntimeError('修复结果丢失已有上级，拒绝写回')
+    gained = sorted(actual_ids - old_ids, key=int)
+    if set(gained) != candidates:
+        raise RuntimeError('新上级未能通过保存结果验证，拒绝写回')
     if actual_ids:
         _wtd_reply_clear_resolved_cached_errors(result, actual_ids)
-    new_errors = _wtd_reply_descendant_cached_errors(result)
-    cleared = sorted({tid for _, tid in old_errors-new_errors if tid in actual_ids}, key=int)
+    after_errors = _wtd_reply_descendant_cached_errors(result)
+    cleared = sorted({tid for _, tid in old_errors - after_errors if tid in actual_ids}, key=int)
     if not gained and not cleared:
         return old, [], []
     if result.get('data') != old.get('data'):
-        raise RuntimeError('主推文内容发生变化，拒绝写回')
-    # Cache-only changes never qualify. Every write must make real progress.
+        raise RuntimeError('主推文内容被改动，拒绝写回')
     return result, gained, cleared
+# _WTD_REPLY_IDEMPOTENT_V2_END
+
+
 
 
 def _wtd_reply_write_verified(path, original_bytes, revised):
